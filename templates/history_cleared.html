@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Cleared History · Cash Reconciliation Pro</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="{{ url_for('static', filename='recon.ico') }}">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --line: #243356;
+      --line-softer: #1b2a4a;
+      --text: #e7ecf6;
+      --muted: #9fb2ce;
+      --chip: #0f2248;
+      --accent: #60a5fa;
+      --ok: #22c55e;
+      --bad: #ef4444;
+      --shadow: 0 10px 30px rgba(0, 0, 0, .15);
+      --radius: 18px;
+      --header-h: 76px;
+      --pad-vert: 9px;
+      --pad-hor: 10px;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      color: var(--text);
+      background: linear-gradient(180deg, #070c1b 0%, #050812 100%);
+      font-family: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+      font-size: 16px;
+      line-height: 1.4;
+    }
+    header {
+      position: fixed;
+      top: 0; left: 0; right: 0;
+      z-index: 100;
+      background: linear-gradient(180deg, rgba(9, 14, 31, .95), rgba(9, 14, 31, .85));
+      border-bottom: 1px solid var(--line);
+      padding: 12px 18px;
+      backdrop-filter: blur(8px);
+    }
+    .nav {
+      max-width: 2000px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand { color: inherit; text-decoration: none; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    .brand:hover { opacity: .9; }
+    .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      padding: 10px 14px;
+      border-radius: 12px;
+      font-weight: 600;
+      font-size: .98rem;
+      cursor: pointer;
+      text-decoration: none;
+      border: 1px solid var(--line);
+      background: linear-gradient(180deg, #0d2043, #0b1732);
+      color: var(--text);
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary { border-color: var(--accent); background: linear-gradient(180deg, #1f3b78, #112a5d); }
+    .btn.ok { border-color: var(--ok); }
+    .btn.ghost { background: transparent; border-color: var(--line-softer); }
+    .wrap {
+      max-width: 2000px;
+      margin: calc(var(--header-h) + 24px) auto 24px;
+      padding: 0 22px 32px;
+    }
+    h1 { margin: 0 0 8px; font-size: 1.25rem; }
+    .note { color: var(--muted); font-size: .95rem; margin-bottom: 16px; }
+    .panel {
+      border: 1px solid var(--line-softer);
+      border-radius: var(--radius);
+      padding: 16px;
+      background: linear-gradient(180deg, #0a1123, #0b1328);
+      margin-bottom: 16px;
+    }
+    .card-title { font-weight: 700; margin: 0 0 12px; font-size: 1.05rem; }
+    .controls { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: .92rem; color: var(--muted); }
+    .field input {
+      background: #0b1530;
+      border: 1px solid var(--line);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 9px 11px;
+      font-size: 1rem;
+    }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--chip);
+      font-size: .95rem;
+      color: var(--muted);
+    }
+    .chip b { font-variant-numeric: tabular-nums; color: var(--text); }
+    .table-wrap {
+      overflow: auto;
+      max-height: calc(100vh - 320px);
+      border-radius: 12px;
+      border: 1px solid var(--line);
+      background: rgba(15, 34, 66, .5);
+      width: 100%;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: .98rem; }
+    thead th {
+      position: sticky;
+      top: 0;
+      background: linear-gradient(180deg, #0f1f42, #0c1834);
+      color: var(--muted);
+      text-align: left;
+      font-weight: 700;
+      border-bottom: 1px solid var(--line);
+      padding: var(--pad-vert) var(--pad-hor);
+      z-index: 10;
+    }
+    tbody td {
+      padding: var(--pad-vert) var(--pad-hor);
+      border-bottom: 1px solid var(--line-softer);
+      color: var(--text);
+    }
+    tbody tr:nth-child(even) { background: rgba(255, 255, 255, .03); }
+    .money { font-variant-numeric: tabular-nums; }
+    .num { font-variant-numeric: tabular-nums; }
+    #toast {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 1000;
+      max-width: 420px;
+    }
+    .toast-item {
+      background: linear-gradient(180deg, #0d2043, #0b1732);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 10px;
+      box-shadow: var(--shadow);
+      font-size: .95rem;
+      margin-top: 8px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="nav">
+      <a href="{{ url_for('app') }}" class="brand">← Back to App</a>
+      <div class="toolbar">
+        <span class="chip">Account: <b>{{ account or '— Select on main app —' }}</b></span>
+        <a class="btn ghost" href="{{ url_for('recon') }}">View Recon</a>
+        <a class="btn" href="{{ url_for('logout') }}">Log out</a>
+      </div>
+    </div>
+  </header>
+
+  <div class="wrap">
+    <h1>Cleared History</h1>
+    <p class="note">Previously matched (cleared) rows for the current account. Select rows and use Recall to send them back to the reconciliation view.</p>
+
+    <div class="panel">
+      <div class="row" style="display:flex;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;gap:12px">
+        <div class="card-title">Filters &amp; actions</div>
+        <div class="toolbar">
+          <div id="histSelChip" class="chip">Selected: <b>0</b></div>
+          <div id="histDiffChip" class="chip">Selected Δ: <b class="num">0.00</b></div>
+          <button type="button" class="btn ok" onclick="recallHistorySelected()">Recall Selected to Recon</button>
+        </div>
+      </div>
+      <div class="controls" style="margin-top:12px">
+        <div class="field">
+          <label for="histFrom">From</label>
+          <input id="histFrom" type="date">
+        </div>
+        <div class="field">
+          <label for="histTo">To</label>
+          <input id="histTo" type="date">
+        </div>
+        <div class="field" style="min-width:180px">
+          <label for="histSym">Symbol</label>
+          <input id="histSym" type="text" placeholder="Symbol">
+        </div>
+        <div class="field" style="min-width:240px">
+          <label for="histMatch">Match ID</label>
+          <input id="histMatch" type="text" placeholder="MATCH #...">
+        </div>
+        <div class="field" style="min-width:260px;flex:1">
+          <label for="histText">Text Search</label>
+          <input id="histText" type="text" placeholder="Description / comments">
+        </div>
+      </div>
+      <div class="toolbar" style="margin-top:8px">
+        <label class="btn ghost" style="gap:10px;cursor:pointer;padding:8px 12px;font-size:.9rem">
+          <input id="histSelectAll" type="checkbox" onchange="toggleHistorySelectAll(this)" />
+          <span>Select All (visible)</span>
+        </label>
+        <button type="button" class="btn ghost" style="padding:8px 12px;font-size:.9rem" onclick="clearHistoryFilters()">Clear Filters</button>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table id="histTable">
+        <thead>
+          <tr>
+            <th style="width:46px"></th>
+            <th>Date</th>
+            <th>Symbol</th>
+            <th>Description</th>
+            <th class="num">AT</th>
+            <th class="num">Broker</th>
+            <th class="num">Difference</th>
+            <th>MatchID</th>
+            <th>Comments</th>
+            <th>SavedAt</th>
+          </tr>
+        </thead>
+        <tbody id="histTBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="toast" aria-live="polite"></div>
+
+  <script>
+    const histTBody = document.getElementById('histTBody');
+    const histFrom = document.getElementById('histFrom');
+    const histTo = document.getElementById('histTo');
+    const histSym = document.getElementById('histSym');
+    const histMatch = document.getElementById('histMatch');
+    const histText = document.getElementById('histText');
+    const histSelChip = document.getElementById('histSelChip');
+    const histDiffChip = document.getElementById('histDiffChip');
+
+    let histRows = [];
+
+    function toast(msg) {
+      const box = document.getElementById('toast');
+      if (!box) return;
+      const el = document.createElement('div');
+      el.className = 'toast-item';
+      el.textContent = msg;
+      box.appendChild(el);
+      setTimeout(() => { el.style.opacity = '0'; }, 2600);
+      setTimeout(() => { box.removeChild(el); }, 3000);
+    }
+
+    function debounce(fn, ms) {
+      let t;
+      return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+    }
+
+    async function loadHistory() {
+      try {
+        const r = await fetch('{{ url_for("history_list") }}');
+        const j = await r.json();
+        if (!r.ok || !j.ok) {
+          toast('History load failed. Select an account on the main app first.');
+          return;
+        }
+        histRows = j.rows || [];
+        renderHistoryTable(histRows);
+      } catch (e) {
+        toast('History load failed');
+      }
+    }
+
+    function renderHistoryTable(rows) {
+      histTBody.innerHTML = '';
+      if (!rows || rows.length === 0) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = '<td colspan="10" class="note" style="padding:16px">No history found. Select an account on the main app and build a rec to see cleared rows here.</td>';
+        histTBody.appendChild(tr);
+        return;
+      }
+      for (const r of rows) {
+        const at = Number(r.AT) || 0;
+        const br = Number(r.Broker) || 0;
+        const diff = (br - at).toFixed(2);
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td><input type="checkbox" class="hpick" onchange="updateHistorySelection()"/></td>
+          <td>${escapeHtml(r.Date || '')}</td>
+          <td>${escapeHtml(r.Symbol || '')}</td>
+          <td>${escapeHtml(r.Description || '')}</td>
+          <td class="money">${at ? Number(at).toFixed(2) : ''}</td>
+          <td class="money">${br ? Number(br).toFixed(2) : ''}</td>
+          <td class="money num">${diff}</td>
+          <td>${escapeHtml(r.MatchID || '')}</td>
+          <td>${escapeHtml(r.Comments || '')}</td>
+          <td>${escapeHtml(r.SavedAt || '')}</td>`;
+        tr.dataset.row = encodeURIComponent(JSON.stringify(r));
+        histTBody.appendChild(tr);
+      }
+      updateHistorySelection();
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function filterHistory() {
+      const f = histFrom.value ? new Date(histFrom.value) : null;
+      const t = histTo.value ? new Date(histTo.value) : null;
+      const sym = (histSym.value || '').trim().toLowerCase();
+      const mid = (histMatch.value || '').trim().toLowerCase();
+      const txt = (histText.value || '').trim().toLowerCase();
+      const rows = (histRows || []).filter(r => {
+        const d = r.Date ? new Date(r.Date) : null;
+        if (f && (!d || d < f)) return false;
+        if (t && (!d || d > t)) return false;
+        if (sym && !(r.Symbol || '').toLowerCase().includes(sym)) return false;
+        if (mid && !(r.MatchID || '').toLowerCase().includes(mid)) return false;
+        const hay = (r.Description || '') + ' ' + (r.Comments || '');
+        if (txt && !hay.toLowerCase().includes(txt)) return false;
+        return true;
+      });
+      renderHistoryTable(rows);
+    }
+
+    function clearHistoryFilters() {
+      [histFrom, histTo, histSym, histMatch, histText].forEach(el => { if (el) el.value = ''; });
+      filterHistory();
+    }
+
+    function toggleHistorySelectAll(box) {
+      histTBody.querySelectorAll('.hpick').forEach(cb => {
+        cb.checked = box.checked;
+      });
+      updateHistorySelection();
+    }
+
+    function updateHistorySelection() {
+      let count = 0, sum = 0;
+      histTBody.querySelectorAll('tr').forEach(tr => {
+        const cb = tr.querySelector('.hpick');
+        if (cb && cb.checked) {
+          count++;
+          const diffCell = tr.querySelector('td:nth-child(7)');
+          const v = parseFloat((diffCell?.textContent || '0').replace(/,/g, ''));
+          if (!isNaN(v)) sum += v;
+        }
+      });
+      if (histSelChip) histSelChip.querySelector('b').textContent = count;
+      if (histDiffChip) histDiffChip.querySelector('b').textContent = sum.toFixed(2);
+    }
+
+    async function recallHistorySelected() {
+      const rows = [];
+      histTBody.querySelectorAll('tr').forEach(tr => {
+        const cb = tr.querySelector('.hpick');
+        if (cb && cb.checked) {
+          try {
+            rows.push(JSON.parse(decodeURIComponent(tr.dataset.row)));
+          } catch (_) {}
+        }
+      });
+      if (rows.length === 0) {
+        toast('Select one or more history rows');
+        return;
+      }
+      try {
+        const r = await fetch('{{ url_for("history_recall") }}', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+          body: JSON.stringify({ rows })
+        });
+        const j = await r.json();
+        if (!r.ok || !j.ok) {
+          toast(j.error || 'Recall failed');
+          return;
+        }
+        toast('Recalled ' + rows.length + ' row(s) to Recon. Redirecting…');
+        window.location.href = '{{ url_for("recon") }}';
+      } catch (e) {
+        toast('Recall failed');
+      }
+    }
+
+    [histFrom, histTo, histSym, histMatch, histText].forEach(el =>
+      el?.addEventListener('input', debounce(filterHistory, 150))
+    );
+
+    loadHistory();
+  </script>
+</body>
+</html>

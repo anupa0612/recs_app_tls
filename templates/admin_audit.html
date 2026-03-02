@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Audit log · Cash Reconciliation Pro</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="{{ url_for('static', filename='recon.ico') }}">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --line: #243356;
+      --text: #e7ecf6;
+      --muted: #9fb2ce;
+      --accent: #60a5fa;
+      --bad: #ef4444;
+      --ok: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      color: var(--text);
+      background: linear-gradient(180deg, #070c1b 0%, #050812 100%);
+      font-family: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+      padding: 20px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+    h1 { margin: 0; font-size: 1.2rem; }
+    .toolbar { display: flex; gap: 10px; align-items: center; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      padding: 10px 14px;
+      border-radius: 12px;
+      font-weight: 600;
+      font-size: .98rem;
+      cursor: pointer;
+      text-decoration: none;
+      border: 1px solid var(--line);
+      background: linear-gradient(180deg, #0d2043, #0b1732);
+      color: var(--text);
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary { border-color: var(--accent); background: linear-gradient(180deg, #1f3b78, #112a5d); }
+    .card {
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      padding: 20px;
+      background: rgba(9, 16, 34, .6);
+      margin-bottom: 20px;
+    }
+    .card h2 { margin: 0 0 16px; font-size: 1.05rem; }
+    .field { margin-bottom: 12px; display: inline-block; margin-right: 16px; vertical-align: top; }
+    label { display: block; font-size: .92rem; color: var(--muted); margin-bottom: 4px; }
+    input, select {
+      background: #0b1530;
+      border: 1px solid var(--line);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 9px 11px;
+      font-size: 1rem;
+    }
+    .filters { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; margin-bottom: 16px; }
+    table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--line); }
+    th { color: var(--muted); font-weight: 600; }
+    .table-wrap { overflow-x: auto; max-height: 70vh; overflow-y: auto; }
+    .details-cell { max-width: 320px; word-break: break-word; font-size: .85rem; color: var(--muted); }
+    .muted { color: var(--muted); }
+    .count { margin-bottom: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Audit log</h1>
+    <div class="toolbar">
+      <a class="btn" href="{{ url_for('admin_users_page') }}">Manage users</a>
+      <a class="btn primary" href="{{ url_for('app') }}">Back to App</a>
+      <a class="btn" href="{{ url_for('logout') }}">Log out</a>
+    </div>
+  </header>
+
+  <div class="card">
+    <h2>Filters</h2>
+    <form method="get" action="{{ url_for('admin_audit_page') }}" class="filters">
+      <div class="field">
+        <label for="user">User</label>
+        <input id="user" name="user" type="text" value="{{ filters.user }}" placeholder="Username" />
+      </div>
+      <div class="field">
+        <label for="action">Action</label>
+        <select id="action" name="action">
+          <option value="">All</option>
+          {% for a in action_types %}
+          <option value="{{ a }}" {% if filters.action == a %}selected{% endif %}>{{ a }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="field">
+        <label for="from_date">From date</label>
+        <input id="from_date" name="from_date" type="date" value="{{ filters.from_date }}" />
+      </div>
+      <div class="field">
+        <label for="to_date">To date</label>
+        <input id="to_date" name="to_date" type="date" value="{{ filters.to_date }}" />
+      </div>
+      <div class="field">
+        <label for="limit">Limit</label>
+        <input id="limit" name="limit" type="number" min="1" max="2000" value="{{ filters.limit }}" style="width:90px" />
+      </div>
+      <div class="field" style="margin-bottom:0">
+        <label>&nbsp;</label>
+        <button type="submit" class="btn primary">Apply</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>Activity</h2>
+    <p class="count">{{ events | length }} event(s)</p>
+    {% if events %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Time (UTC)</th>
+            <th>User</th>
+            <th>Action</th>
+            <th>Details</th>
+            <th>IP</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for e in events %}
+          <tr>
+            <td>{{ e.ts.strftime('%Y-%m-%d %H:%M:%S') if e.ts else '-' }}</td>
+            <td>{{ e.username or '-' }}</td>
+            <td>{{ e.action or '-' }}</td>
+            <td class="details-cell">
+              {% if e.details %}
+                {{ e.details | tojson }}
+              {% else %}
+                -
+              {% endif %}
+            </td>
+            <td>{{ e.ip or '-' }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="muted">No audit events match the filters.</p>
+    {% endif %}
+  </div>
+</body>
+</html>

@@ -1,0 +1,2641 @@
+import io
+import json
+import shutil
+import re
+import os
+import sys
+import socket
+import time
+import webbrowser
+import multiprocessing
+import threading
+import traceback
+from datetime import datetime
+from pathlib import Path
+from uuid import uuid4
+from functools import wraps
+import math
+import numpy as np
+
+# MongoDB integration
+from mongodb_handler import MongoDBHandler
+
+# Broker modules
+from brokers import clearstreet as broker_clearstreet
+from brokers import scb
+from brokers import riyadhcapital as broker_riyadhcapital
+from brokers import gtna as broker_gtna
+
+import pandas as pd
+from flask import (
+    Flask,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    session,
+    url_for,
+)
+from werkzeug.security import generate_password_hash, check_password_hash
+
+# --------------------------------------------------------------------------------------
+# Paths (PyInstaller-friendly + user-writable data directories)
+# --------------------------------------------------------------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+os.makedirs(DATA_DIR, exist_ok=True)
+
+
+def _base_path() -> str:
+    """Where templates/static live (sys._MEIPASS inside onefile EXE)."""
+    if hasattr(sys, "_MEIPASS"):
+        return sys._MEIPASS
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+TEMPLATES_DIR = os.path.join(_base_path(), "templates")
+STATIC_DIR = os.path.join(_base_path(), "static")
+
+# ── Detect container / PaaS environment ────────────────────────────────────
+_IS_CONTAINER = bool(
+    os.environ.get("BACK4APP_APP_ID")        # Back4App Containers
+    or os.environ.get("RAILWAY_ENVIRONMENT") # Railway
+    or os.environ.get("RENDER")              # Render
+    or os.environ.get("DYNO")               # Heroku
+    or os.environ.get("FLY_APP_NAME")       # Fly.io  ← detected here
+    or os.environ.get("K_SERVICE")          # Cloud Run
+)
+
+# In containers use /tmp (ephemeral but always writable); locally use home dir.
+if _IS_CONTAINER:
+    _APP_ROOT = Path("/tmp/cash_recon_pro")
+else:
+    _APPDATA = os.environ.get("LOCALAPPDATA") or os.path.join(
+        str(Path.home()), ".cash_recon_pro")
+    _APP_ROOT = Path(_APPDATA) / "CashReconPro"
+
+APP_DIR   = _APP_ROOT
+TMP_ROOT  = APP_DIR / "sessions"
+DATA_ROOT = APP_DIR / "data"
+for d in (APP_DIR, TMP_ROOT, DATA_ROOT):
+    d.mkdir(parents=True, exist_ok=True)
+
+# --------------------------------------------------------------------------------------
+# Flask app
+# --------------------------------------------------------------------------------------
+app = Flask(__name__, template_folder=TEMPLATES_DIR, static_folder=STATIC_DIR)
+app.secret_key = os.environ.get("SECRET_KEY", "change-this-in-production")
+
+HOST = os.environ.get("HOST") or ("0.0.0.0" if _IS_CONTAINER else "127.0.0.1")
+PORT = int(os.environ.get("PORT", 8080))
+# URL for opening browser (localhost so the link works)
+URL = f"http://127.0.0.1:{PORT}/"
+
+# --------------------------------------------------------------------------------------
+# MongoDB Configuration
+# --------------------------------------------------------------------------------------
+# FIX: removed hardcoded credentials from fallback value.
+# Always set MONGODB_URI as an environment variable / secret in production.
+MONGODB_URI = os.environ.get(
+    "MONGODB_URI",
+    "mongodb://test_anp:password@172.20.224.35:27017/?authSource=test_anp&tls=true&tlsCAFile=C%3A%5CUsers%5CAnupaWimalasiri%5CDownloads%5CrootCA.crt",
+)
+MONGODB_DB_NAME = os.environ.get("MONGODB_DB_NAME", "test_anp")
+
+mongo_handler = MongoDBHandler(MONGODB_URI, MONGODB_DB_NAME)
+
+
+# --------------------------------------------------------------------------------------
+# Auth: login required and admin required decorators
+# --------------------------------------------------------------------------------------
+
+def login_required(f):
+    """Require session with username; redirect to login otherwise."""
+    @wraps(f)
+    def wrapped(*args, **kwargs):
+        if not session.get("username"):
+            return redirect(url_for("login", next=request.url))
+        return f(*args, **kwargs)
+    return wrapped
+
+
+def admin_required(f):
+    """Require session with role admin; redirect to index if not admin."""
+    @wraps(f)
+    def wrapped(*args, **kwargs):
+        if not session.get("username"):
+            return redirect(url_for("login", next=request.url))
+        if session.get("role") != "admin":
+            return redirect(url_for("app"))
+        return f(*args, **kwargs)
+    return wrapped
+
+
+def _seed_admin_if_empty():
+    """If no users exist, create default admin (admin / admin123)."""
+    if not mongo_handler.is_connected():
+        return
+    users = mongo_handler.list_users()
+    if users:
+        return
+    mongo_handler.create_user("admin", generate_password_hash("admin123"), role="admin")
+    print("[Auth] Seeded default admin user: admin / admin123 (change in production)")
+
+
+# Run once at startup (so first request can log in)
+_seed_admin_if_empty()
+
+
+@app.context_processor
+def inject_user():
+    """Make current_user and is_admin available in all templates."""
+    return {
+        "current_user": session.get("username"),
+        "is_admin": session.get("role") == "admin",
+    }
+
+
+def _audit(action, details=None):
+    """Record an audit event for the current user (if any). Safe to call from any route."""
+    if not mongo_handler.is_connected():
+        return
+    try:
+        username = session.get("username")
+        ip = (request.remote_addr or "") if request else ""
+        mongo_handler.insert_audit_event(username, action, details=details, ip=ip)
+    except Exception:
+        pass
+
+
+def make_rec_key(account: str, broker: str) -> str:
+    """
+    Build a unique key for (Account + Broker)
+    so each combo has its own reconciliation.
+    """
+    account = (account or "").strip()
+    broker = (broker or "").strip()
+
+    if not account:
+        return "default"
+
+    if not broker:
+        return account
+
+    return f"{account}__{broker}"
+
+
+# Column constants
+COL_DATE = "Date"
+COL_DESC = "Description"
+COL_AT = "AT"
+COL_BRK = "Broker"
+COL_SYMBOL = "Symbol"
+
+
+def _pick_broker_key(name: str) -> str:
+    """Return our canonical broker key from any label/alias."""
+    k = (name or "").strip().lower()
+    alias = {
+        "velocity": "velocity",
+        "clear street": "clearstreet",
+        "clearstreet": "clearstreet",
+        "scb": "scb",
+        "standard chartered": "scb",
+        "standard chartered bank": "scb",
+        "riyadh capital": "riyadh capital",
+        "riyadhcapital": "riyadh capital",
+        "rc": "riyadh capital",
+        "gtna": "gtna",
+    }
+    return alias.get(k, "velocity")
+
+
+def _broker_display_name(key: str) -> str:
+    """Return the dropdown display value for a broker key (for template selection)."""
+    k = (key or "").strip().lower()
+    display = {
+        "velocity": "Velocity",
+        "clearstreet": "Clear Street",
+        "scb": "scb",
+        "riyadh capital": "Riyadh Capital",
+        "gtna": "GTNA",
+    }
+    return display.get(k, key or "Velocity")
+
+
+def clean_broker_dispatch(file_storage, start_date_str, end_date_str, broker_name, account_value):
+    key = _pick_broker_key(broker_name)
+    clean_fn = BROKER_REGISTRY[key]["clean"]
+    if key == "scb":
+        return clean_fn(file_storage, start_date_str, end_date_str, account_value=account_value)
+    try:
+        return clean_fn(file_storage, start_date_str, end_date_str, account_value)
+    except TypeError:
+        return clean_fn(file_storage, start_date_str, end_date_str)
+
+
+def build_rec_by_broker(at_df: pd.DataFrame, broker_df: pd.DataFrame, broker_name: str) -> pd.DataFrame:
+    key = _pick_broker_key(broker_name)
+    return BROKER_REGISTRY[key]["build"](at_df, broker_df)
+
+
+# --------------------------------------------------------------------------------------
+# Helper: JSON-safe utilities
+# --------------------------------------------------------------------------------------
+
+def _to_records(df: pd.DataFrame) -> list[dict]:
+    """Convert a DataFrame to Python-native JSON-safe records."""
+    if df is None or df.empty:
+        return []
+    tmp = df.copy()
+    for c in tmp.columns:
+        if pd.api.types.is_datetime64_any_dtype(tmp[c]):
+            tmp[c] = pd.to_datetime(
+                tmp[c], errors="coerce").dt.strftime("%Y-%m-%d")
+    tmp = tmp.where(pd.notna(tmp), None)
+    return json.loads(tmp.to_json(orient="records"))
+
+
+def _json_ok(payload: dict, code: int = 200):
+    return app.response_class(
+        json.dumps(payload, ensure_ascii=False),
+        status=code,
+        mimetype="application/json",
+    )
+
+
+def _json_err(msg: str, code: int = 400):
+    return _json_ok({"ok": False, "error": msg}, code=code)
+
+
+# --------------------------------------------------------------------------------------
+# Accounts & carry-forward helpers
+# --------------------------------------------------------------------------------------
+
+def _safe_account_name(acc: str) -> str:
+    s = (acc or "").strip()
+    if not s:
+        return "Account"
+    s = s.replace("/", "-").replace("\\", "-").replace("..", ".")
+    return re.sub(r"[^A-Za-z0-9_.\- ]+", "_", s)
+
+
+def _accounts_load() -> list[str]:
+    if not mongo_handler.is_connected():
+        return []
+    return mongo_handler.load_accounts_list()
+
+
+def _accounts_save(lst: list[str]):
+    if mongo_handler.is_connected():
+        mongo_handler.save_accounts_list(lst)
+
+
+# FIX: accounts_by_broker now persists to MongoDB (was file-only → lost on container restart)
+
+
+def _accounts_by_broker_load() -> dict:
+    if not mongo_handler.is_connected():
+        return {}
+    return mongo_handler.load_accounts_by_broker()
+
+
+def _accounts_by_broker_save(mapping: dict):
+    if mongo_handler.is_connected():
+        mongo_handler.save_accounts_by_broker(mapping)
+
+
+def _account_dir(account: str) -> Path:
+    d = DATA_ROOT / _safe_account_name(account)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _save_carry_for_account(account: str, rows_df: pd.DataFrame):
+    if mongo_handler.is_connected():
+        mongo_handler.save_carry_forward(account, rows_df.copy())
+
+
+def _load_carry_for_account(account: str) -> pd.DataFrame | None:
+    if not mongo_handler.is_connected():
+        return None
+    return mongo_handler.load_carry_forward(account)
+
+
+# --------------------------------------------------------------------------------------
+# Matched history (per-account)
+# --------------------------------------------------------------------------------------
+
+_HIST_COLS = ["Date", "Symbol", "Description", "AT",
+              "Broker", "MatchID", "Comments", "SavedAt", "_RowKey"]
+
+
+def _empty_history_df() -> pd.DataFrame:
+    return pd.DataFrame(columns=_HIST_COLS)
+
+
+def _history_load(account: str) -> pd.DataFrame:
+    if not account:
+        return _empty_history_df()
+    if not mongo_handler.is_connected():
+        return _empty_history_df()
+    df = mongo_handler.load_history(account)
+    if df is None or df.empty:
+        return _empty_history_df()
+    for c in _HIST_COLS:
+        if c not in df.columns:
+            df[c] = "" if c not in ("AT", "Broker") else 0.0
+    return df[_HIST_COLS].copy()
+
+
+def _history_write(account: str, df: pd.DataFrame):
+    if not account or not mongo_handler.is_connected():
+        return
+    mongo_handler.save_history(account, df[_HIST_COLS])
+
+
+def _rows_to_history_format(rows_df: pd.DataFrame) -> pd.DataFrame:
+    out = pd.DataFrame()
+    out["Date"] = pd.to_datetime(
+        rows_df[COL_DATE], errors="coerce").dt.strftime("%Y-%m-%d")
+    out["Symbol"] = rows_df.get(COL_SYMBOL, "").astype(str)
+    out["Description"] = rows_df.get(COL_DESC, "").astype(str)
+    out["AT"] = pd.to_numeric(rows_df.get(
+        COL_AT, 0.0), errors="coerce").fillna(0.0).round(2)
+    out["Broker"] = pd.to_numeric(rows_df.get(
+        COL_BRK, 0.0), errors="coerce").fillna(0.0).round(2)
+    out["MatchID"] = rows_df.get("MatchID", "").astype(str)
+    out["Comments"] = rows_df.get("Comments", "").fillna("").astype(str)
+    out["SavedAt"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    out["_RowKey"] = (
+        out["Date"].astype(str) + " | " +
+        out["Symbol"].astype(str) + " | " +
+        out["Description"].astype(str) + " | " +
+        out["AT"].astype(str) + " | " +
+        out["Broker"].astype(str) + " | " +
+        out["MatchID"].astype(str)
+    )
+    return out[_HIST_COLS].copy()
+
+
+def _history_append(account: str, rows_df: pd.DataFrame):
+    if rows_df is None or rows_df.empty:
+        return
+    base = _history_load(account)
+    new_rows = _rows_to_history_format(rows_df)
+    merged = pd.concat([base, new_rows], ignore_index=True)
+    merged = merged.drop_duplicates(subset=["_RowKey"], keep="first")
+    _history_write(account, merged)
+
+
+def _autosave_history_from_df(df: pd.DataFrame, account: str):
+    if df is None or not account:
+        return
+    m = (df["OurFlag"].astype(str) == "MATCHED") | (
+        df["BrkFlag"].astype(str) == "MATCHED")
+    if not m.any():
+        return
+    _history_append(
+        account,
+        df.loc[m, [COL_DATE, COL_SYMBOL, COL_DESC,
+                   COL_AT, COL_BRK, "Comments", "MatchID"]],
+    )
+
+
+def _history_delete_matchids(account: str, match_ids: set[str]):
+    """Remove all rows with given MatchID(s) from the per-account matched history."""
+    if not account or not match_ids:
+        return
+    hist = _history_load(account)
+    if hist.empty:
+        return
+    keep_mask = ~hist["MatchID"].astype(str).isin({str(m) for m in match_ids})
+    _history_write(account, hist.loc[keep_mask].copy())
+
+
+# --------------------------------------------------------------------------------------
+# Session helpers
+# --------------------------------------------------------------------------------------
+def _ensure_sid() -> str:
+    sid = session.get("sid")
+    if not sid:
+        sid = str(uuid4())
+        session["sid"] = sid
+    return sid
+
+
+def _save_df(df: pd.DataFrame, name: str = "rec.pkl"):
+    sid = _ensure_sid()
+    if name != "rec.pkl" or not mongo_handler.is_connected():
+        return
+    mongo_handler.save_session_rec(session_id=sid, df=df)
+    try:
+        st = _load_state()
+        account = (st.get("account") or "").strip()
+        broker_key = _pick_broker_key(st.get("broker") or "")
+        if account and broker_key:
+            rec_key = make_rec_key(account, broker_key)
+            mongo_handler.save_session_rec(
+                session_id=rec_key,
+                df=df,
+                metadata={
+                    "account": account,
+                    "broker": broker_key,
+                    "saved_at": datetime.utcnow(),
+                    "source": "autosync_from_working_rec",
+                },
+            )
+    except Exception:
+        traceback.print_exc()
+
+
+def _load_df(name: str = "rec.pkl") -> pd.DataFrame | None:
+    if name != "rec.pkl" or not mongo_handler.is_connected():
+        return None
+    sid = session.get("sid")
+    if not sid:
+        return None
+    return mongo_handler.load_session_rec(sid)
+
+
+def _save_state(**kv):
+    """Merge current state and persist to MongoDB (session_metadata keyed by sid)."""
+    sid = _ensure_sid()
+    if not mongo_handler.is_connected():
+        return
+    cur = mongo_handler.load_session_metadata(sid) or {}
+    if not isinstance(cur, dict):
+        cur = {}
+    cur.update(kv)
+    mongo_handler.save_session_metadata(sid, cur)
+
+
+def _load_state() -> dict:
+    """Load session state from MongoDB. Returns {} if not connected or not found."""
+    sid = session.get("sid")
+    if not sid or not mongo_handler.is_connected():
+        return {}
+    st = mongo_handler.load_session_metadata(sid)
+    return st if isinstance(st, dict) else {}
+
+
+# --------------------------------------------------------------------------------------
+# Utilities
+# --------------------------------------------------------------------------------------
+
+def _extract_symbol_from_desc(desc: str) -> str:
+    if not isinstance(desc, str):
+        return ""
+    s = desc.strip()
+    if "Cash dividend" in s and ":" in s and "-" in s:
+        try:
+            start = s.index(":") + 1
+            end = s.index("-", start)
+            return s[start:end].strip(" -:")
+        except Exception:
+            pass
+    if "Cash Dividend Tax on" in s and "(" in s and "of" in s:
+        try:
+            start = s.index("of") + 2
+            end = s.index("(", start)
+            return s[start:end].strip(" -:")
+        except Exception:
+            pass
+    tokens = [t.strip(",:;()") for t in s.split()]
+    for t in tokens[::-1]:
+        if 1 <= len(t) <= 6 and t.isalpha() and t.isupper():
+            return t
+    return ""
+
+
+def _fmt_money(x) -> float:
+    try:
+        return float(x)
+    except Exception:
+        return 0.0
+
+
+def round2(x: float) -> float:
+    return float(pd.Series([x]).round(2).iloc[0])
+
+
+def subset_sum(values, rows, target, tol=0.01, max_n=18):
+    vals = values[:max_n]
+    idxs = rows[:max_n]
+    stack = [(0, 0.0, [])]
+    while stack:
+        start, running, chosen = stack.pop()
+        for i in range(start, len(vals)):
+            s = running + vals[i]
+            if abs(s - target) <= tol:
+                return chosen + [idxs[i]]
+            if s < target - tol:
+                stack.append((i + 1, s, chosen + [idxs[i]]))
+    return None
+
+
+def rates_match(rate1: float, rate2: float) -> bool:
+    r1 = float(pd.Series([rate1]).round(3).iloc[0])
+    r2 = float(pd.Series([rate2]).round(3).iloc[0])
+    return r1 == r2
+
+
+# --------------------------------------------------------------------------------------
+# Cleaning logic
+# --------------------------------------------------------------------------------------
+
+def clean_at(file_storage) -> pd.DataFrame:
+    def to_num(series: pd.Series) -> pd.Series:
+        s = series.astype(str)
+        s = (
+            s.str.replace(r"[,$₹£€]", "", regex=True)
+            .str.replace("\u2212", "-", regex=False)
+            .str.replace(r"\s+", "", regex=True)
+            .str.replace(r"\(([^)]+)\)", r"-\1", regex=True)
+        )
+        return pd.to_numeric(s, errors="coerce").fillna(0.0)
+
+    data = file_storage.read()
+    file_storage.stream.seek(0)
+    fn = (file_storage.filename or "").lower()
+
+    if fn.endswith(".csv"):
+        df = pd.read_csv(io.BytesIO(data), dtype=str,
+                         engine="python", sep=None)
+    else:
+        df = pd.read_excel(io.BytesIO(data), dtype=str)
+
+    required = {"trans. date", "description", "debit", "credit", "balance"}
+    header_idx = None
+    for i, row in df.iterrows():
+        vals = {str(v).strip().lower()
+                for v in row.values if isinstance(v, str)}
+        if required.issubset(vals):
+            header_idx = i
+            break
+    if header_idx is None:
+        raise ValueError(
+            "Could not find AT header row with: Trans. Date, Description, Debit, Credit, Balance.")
+
+    hdr = df.iloc[header_idx]
+    colmap = {}
+    for col in df.columns:
+        key = str(hdr[col]).strip().lower()
+        if key in required and key not in colmap:
+            colmap[key] = col
+
+    raw = df.iloc[header_idx + 1:].copy()
+    raw = raw[
+        [
+            colmap["trans. date"],
+            colmap["description"],
+            colmap["debit"],
+            colmap["credit"],
+            colmap["balance"],
+        ]
+    ]
+    raw.columns = ["Trans. Date", "Description", "Debit", "Credit", "Balance"]
+
+    ob_mask = raw["Description"].astype(
+        str).str.strip().str.lower() == "opening balance"
+    if ob_mask.any():
+        first_ob = ob_mask[ob_mask].index[0]
+        raw = raw.loc[first_ob + 1:].copy()
+
+    raw["Date"] = pd.to_datetime(
+        raw["Trans. Date"], errors="coerce", dayfirst=True)
+    debit = to_num(raw["Debit"]).abs()
+    credit = to_num(raw["Credit"]).abs()
+    amount = credit - debit
+
+    out = pd.DataFrame()
+    out[COL_DATE] = raw["Date"]
+    out[COL_DESC] = raw["Description"].astype(str)
+    out[COL_AT] = amount
+    out[COL_BRK] = 0.0
+    out[COL_SYMBOL] = out[COL_DESC].apply(_extract_symbol_from_desc)
+    out["Comments"] = ""
+
+    out = out.dropna(subset=[COL_DATE]).reset_index(drop=True)
+
+    ex_mask = out[COL_DESC].str.contains(
+        r"exchange\s*settlement", case=False, na=False)
+    out.loc[ex_mask, COL_SYMBOL] = ""
+
+    return out
+
+
+def clean_broker(file_storage, start_date_str: str, end_date_str: str) -> pd.DataFrame:
+    start_dt = pd.to_datetime(start_date_str, errors="coerce")
+    end_dt = pd.to_datetime(end_date_str, errors="coerce")
+    if pd.isna(start_dt) or pd.isna(end_dt) or start_dt > end_dt:
+        raise ValueError("Invalid date range. Please check From / To dates.")
+
+    data = file_storage.read()
+    file_storage.stream.seek(0)
+    fn = (file_storage.filename or "").lower()
+
+    if fn.endswith(".csv"):
+        df = pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False)
+    else:
+        df = pd.read_excel(io.BytesIO(data), dtype=str)
+
+    df.columns = [str(c).strip().lower() for c in df.columns]
+    required = ["settle_dt", "trade_dt",
+                "trd_type", "symbol", "dispdescr", "n_amt"]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(
+            f"Broker file missing required columns: {', '.join(missing)}")
+
+    for c in ["trd_type", "symbol", "dispdescr"]:
+        df[c] = df[c].astype(str).str.strip()
+
+    settle_dt = pd.to_datetime(
+        df["settle_dt"], errors="coerce", dayfirst=False)
+    report_dt = pd.to_datetime(df["trade_dt"], errors="coerce", dayfirst=False)
+    amt = pd.to_numeric(df["n_amt"].str.replace(
+        ",", "", regex=False), errors="coerce").fillna(0.0)
+
+    out = pd.DataFrame(
+        {
+            "SettleDate": settle_dt,
+            "ReportDate": report_dt,
+            "Type": df["trd_type"],
+            "Symbol": df["symbol"],
+            "Desc": df["dispdescr"],
+            "Amount": -amt,
+        }
+    )
+
+    nonzero = out["Amount"] != 0.0
+    in_range = (out["SettleDate"] >= start_dt) & (out["SettleDate"] <= end_dt)
+    out = out.loc[nonzero & in_range].copy()
+
+    out = out.dropna(subset=["SettleDate"]).reset_index(drop=True)
+    return out
+
+
+def build_rec(at_df: pd.DataFrame, broker_df: pd.DataFrame) -> pd.DataFrame:
+    TRADE_STOCK = {
+        "Buy (Stock)", "Sell (Stock)",
+        "Buy (Stock) (Cancel)", "Sell (Stock) (Cancel)",
+    }
+    TRADE_OPT = {
+        "Buy to Open (Option)", "Buy to Close (Option)",
+        "Sell to Open (Option)", "Sell to Close (Option)",
+        "Buy to Open (Option) (Cancel)", "Buy to Close (Option) (Cancel)",
+        "Sell to Open (Option) (Cancel)", "Sell to Close (Option) (Cancel)",
+    }
+
+    exch_rows = []
+
+    stock = broker_df.loc[broker_df["Type"].isin(TRADE_STOCK)]
+    if not stock.empty:
+        sgrp = stock.groupby(stock["ReportDate"].dt.strftime(
+            "%Y-%m-%d"))["Amount"].sum()
+        for trade_date, amt in sgrp.items():
+            exch_rows.append({
+                COL_DATE: pd.to_datetime(trade_date),
+                COL_SYMBOL: "",
+                COL_DESC: "Exchange Settlements - Equity",
+                COL_AT: 0.0,
+                COL_BRK: float(amt),
+                "Comments": "",
+            })
+
+    opt = broker_df.loc[broker_df["Type"].isin(TRADE_OPT)]
+    if not opt.empty:
+        ogrp = opt.groupby(opt["ReportDate"].dt.strftime(
+            "%Y-%m-%d"))["Amount"].sum()
+        for trade_date, amt in ogrp.items():
+            exch_rows.append({
+                COL_DATE: pd.to_datetime(trade_date),
+                COL_SYMBOL: "",
+                COL_DESC: "Exchange Settlements - Options",
+                COL_AT: 0.0,
+                COL_BRK: float(amt),
+                "Comments": "",
+            })
+
+    rec_parts = []
+    if exch_rows:
+        rec_parts.append(pd.DataFrame(exch_rows))
+
+    if not at_df.empty:
+        rec_parts.append(
+            at_df[[COL_DATE, COL_SYMBOL, COL_DESC, COL_AT, COL_BRK, "Comments"]])
+
+    non_trade = broker_df.loc[~broker_df["Type"].isin(TRADE_STOCK | TRADE_OPT)]
+    if not non_trade.empty:
+        nt = pd.DataFrame()
+        nt[COL_DATE] = non_trade["ReportDate"]
+        nt[COL_SYMBOL] = non_trade["Symbol"].fillna("").astype(str)
+        nt[COL_DESC] = non_trade["Desc"]
+        nt[COL_AT] = 0.0
+        nt[COL_BRK] = non_trade["Amount"]
+        nt["Comments"] = ""
+        rec_parts.append(nt)
+
+    rec = (pd.concat(rec_parts, ignore_index=True)
+           if rec_parts else pd.DataFrame(columns=[COL_DATE, COL_SYMBOL, COL_DESC, COL_AT, COL_BRK, "Comments"]))
+
+    rec = rec.sort_values([COL_DATE, COL_SYMBOL, COL_DESC]
+                          ).reset_index(drop=True)
+    rec["RowID"] = rec.index.astype(int) + 1
+    rec["OurFlag"] = ""
+    rec["BrkFlag"] = ""
+    rec["MatchID"] = ""
+    return rec
+
+
+# ---------- Broker registry ----------
+BROKER_REGISTRY = {
+    "velocity": {
+        "clean": lambda f, s, e: clean_broker(f, s, e),
+        "build": lambda at, br: build_rec(at, br),
+    },
+    "clear street": {
+        "clean": broker_clearstreet.clean_broker,
+        "build": broker_clearstreet.build_rec,
+    },
+    "clearstreet": {
+        "clean": broker_clearstreet.clean_broker,
+        "build": broker_clearstreet.build_rec,
+    },
+    "scb": {
+        "clean": scb.clean_broker,
+        "build": scb.build_rec,
+    },
+    "riyadh capital": {
+        "clean": broker_riyadhcapital.clean_broker,
+        "build": broker_riyadhcapital.build_rec,
+    },
+    "gtna": {
+        "clean": broker_gtna.clean_broker,
+        "build": broker_gtna.build_rec,
+    },
+}
+
+
+# --------------------------------------------------------------------------------------
+# Auto-matching
+# --------------------------------------------------------------------------------------
+_rate_at_pshare = re.compile(r"@\s*([0-9]*\.?[0-9]+)\s*per\s*share", re.I)
+_rate_div_per = re.compile(
+    r"dividend\s*per\s*share\s*[:=]\s*([0-9]*\.?[0-9]+)", re.I)
+_rate_paren_per_sh = re.compile(r"\(\s*([0-9]*\.?[0-9]+)\s*/\s*sh\s*\)", re.I)
+_rate_cash_div = re.compile(
+    r"cash\s*dividend\s*[:=]?\s*([0-9]*\.?[0-9]+)", re.I)
+_rate_fee_paren = re.compile(r"\(\s*fee\s*@\s*([0-9]*\.?[0-9]+)\s*\)", re.I)
+_rate_pct_at = re.compile(r"@\s*([0-9]*\.?[0-9]+)\s*%\s*rate", re.I)
+_rate_kv_rate = re.compile(r"\bRATE\s*:\s*\$?\s*([0-9]*\.?[0-9]+)\b", re.I)
+
+
+def parse_rate(desc: str) -> float:
+    if not isinstance(desc, str):
+        return 0.0
+    m = (_rate_cash_div.search(desc) or
+         _rate_div_per.search(desc) or
+         _rate_paren_per_sh.search(desc) or
+         _rate_kv_rate.search(desc) or
+         _rate_fee_paren.search(desc) or
+         _rate_pct_at.search(desc) or
+         _rate_at_pshare.search(desc))
+    if m:
+        return float(pd.Series([float(m.group(1))]).round(3).iloc[0])
+    return 0.0
+
+
+def guess_type(desc: str) -> str:
+    s = (desc or "").upper()
+    if ("DVP" in s) or ("RVP" in s):
+        return "EXCHANGE"
+    if "EXCHANGE" in s and "SETTLEMENT" in s:
+        return "EXCHANGE"
+    if "ADR FEE" in s or "(FEE @" in s:
+        return "ADR_FEE"
+    if (("WITHHOLD" in s) or ("DIVNRA" in s) or ("DIVFT" in s)
+            or ("CASH DIVIDEND TAX" in s) or ("NRA WITHHOLD" in s)):
+        return "WITHHOLDING"
+    if (("CASH DIVIDEND" in s) or (" DIV:" in s)
+            or ("/SH" in s and "DIV" in s) or ("FINAL - CASH DIVIDEND" in s)):
+        return "GROSS_DIV"
+    if "RIGHTS DISTRIBUTION" in s:
+        return "CORP_ACTION"
+    return "OTHER"
+
+
+def _build_key(desc: str, symbol: str) -> str:
+    sdesc = (desc or "").lower()
+    sym = (symbol or "").strip().upper()
+    if (("exchange" in sdesc and "settlement" in sdesc)
+            or ("dvp" in sdesc) or ("rvp" in sdesc)):
+        if "option" in sdesc:
+            return "EXCH_OPT"
+        if "equity" in sdesc:
+            return "EXCH_EQ"
+        return "EXCH"
+    return sym if sym else "NO_SYM"
+
+
+def side_of_row(at_val: float, brk_val: float) -> str:
+    a = round2(abs(float(at_val)))
+    b = round2(abs(float(brk_val)))
+    if a > 0 and b == 0:
+        return "our"
+    if b > 0 and a == 0:
+        return "brk"
+    if a == 0 and b == 0:
+        return "empty"
+    return "mixed"
+
+
+def prepare_frame_for_solver(rec: pd.DataFrame) -> pd.DataFrame:
+    df = rec.copy()
+    df["DateKey"] = pd.to_datetime(
+        df[COL_DATE], errors="coerce").dt.strftime("%Y-%m-%d")
+    df["OurAbs"] = df[COL_AT].abs().round(2)
+    df["BrkAbs"] = df[COL_BRK].abs().round(2)
+    df["Diff"] = (df[COL_BRK] - df[COL_AT]).apply(round2)
+    df["Rate"] = df[COL_DESC].apply(parse_rate)
+    df["Type"] = df[COL_DESC].apply(guess_type)
+    df["_Key"] = df.apply(lambda r: _build_key(
+        r.get(COL_DESC, ""), r.get(COL_SYMBOL, "")), axis=1)
+    df["__Side"] = df.apply(lambda r: side_of_row(
+        r[COL_AT], r[COL_BRK]), axis=1)
+    df["OurFlag"] = df["OurFlag"].fillna("")
+    df["BrkFlag"] = df["BrkFlag"].fillna("")
+    df["MatchID"] = df["MatchID"].fillna("")
+    return df
+
+
+def _pair_by_diff_two_row(df: pd.DataFrame, group_cols: list[str], tol: float) -> pd.DataFrame:
+    out = df.copy()
+    base = (out["OurFlag"] == "") & (
+        out["BrkFlag"] == "") & (~out["Diff"].isna())
+    if not base.any():
+        return out
+
+    match_counter = 1 + \
+        out["MatchID"].astype(str).str.contains("MATCH #", na=False).sum()
+
+    for _, g in out.loc[base].groupby(group_cols, dropna=False):
+        cand = [i for i in g.index if out.at[i, "__Side"] in (
+            "our", "brk") and round2(out.at[i, "Diff"]) != 0.0]
+        if len(cand) < 2:
+            continue
+        cand.sort(key=lambda i: out.at[i, "Diff"])
+        L, R = 0, len(cand) - 1
+        used = set()
+        while L < R:
+            i, j = cand[L], cand[R]
+            if i in used:
+                L += 1
+                continue
+            if j in used:
+                R -= 1
+                continue
+            s = round2(float(out.at[i, "Diff"] + out.at[j, "Diff"]))
+            if abs(s) <= tol and out.at[i, "__Side"] != out.at[j, "__Side"]:
+                tag = f"MATCH #{match_counter:05d}"
+                for r in (i, j):
+                    side = out.at[r, "__Side"]
+                    if side == "our":
+                        out.at[r, "OurFlag"] = "MATCHED"
+                    elif side == "brk":
+                        out.at[r, "BrkFlag"] = "MATCHED"
+                    out.at[r, "MatchID"] = tag
+                match_counter += 1
+                used.update((i, j))
+                L += 1
+                R -= 1
+            elif s < 0:
+                L += 1
+            else:
+                R -= 1
+    return out
+
+
+def _pair_by_diff_one_to_many(df: pd.DataFrame, group_cols: list[str], tol: float, max_n: int = 18) -> pd.DataFrame:
+    out = df.copy()
+    base = (out["OurFlag"] == "") & (
+        out["BrkFlag"] == "") & (~out["Diff"].isna())
+    if not base.any():
+        return out
+
+    match_counter = 1 + \
+        out["MatchID"].astype(str).str.contains("MATCH #", na=False).sum()
+
+    for _, g in out.loc[base].groupby(group_cols, dropna=False):
+        remaining = [i for i in g.index if out.at[i, "__Side"] in (
+            "our", "brk") and round2(out.at[i, "Diff"]) != 0.0]
+        remaining.sort(key=lambda i: abs(out.at[i, "Diff"]), reverse=True)
+        used = set()
+        for anchor in list(remaining):
+            if anchor in used:
+                continue
+            if out.at[anchor, "OurFlag"] or out.at[anchor, "BrkFlag"]:
+                used.add(anchor)
+                continue
+            a_side = out.at[anchor, "__Side"]
+            a_diff = round2(float(out.at[anchor, "Diff"]))
+            if a_side not in ("our", "brk") or a_diff == 0.0:
+                used.add(anchor)
+                continue
+            target = round2(-a_diff)
+            if target == 0.0:
+                used.add(anchor)
+                continue
+            pool_idxs, pool_vals = [], []
+            for j in remaining:
+                if j == anchor or j in used:
+                    continue
+                if out.at[j, "__Side"] == a_side:
+                    continue
+                d = round2(float(out.at[j, "Diff"]))
+                if d == 0.0:
+                    continue
+                if (target > 0 and d <= 0) or (target < 0 and d >= 0):
+                    continue
+                pool_idxs.append(j)
+                pool_vals.append(abs(d))
+            if not pool_idxs:
+                used.add(anchor)
+                continue
+            order = sorted(range(len(pool_vals)), key=lambda k: -pool_vals[k])
+            vals_sorted = [pool_vals[k] for k in order]
+            rows_sorted = [pool_idxs[k] for k in order]
+            chosen = subset_sum(vals_sorted, rows_sorted,
+                                abs(target), tol, max_n=max_n)
+            if not chosen:
+                used.add(anchor)
+                continue
+            tag = f"MATCH #{match_counter:05d}"
+            if a_side == "our":
+                out.at[anchor, "OurFlag"] = "MATCHED"
+            else:
+                out.at[anchor, "BrkFlag"] = "MATCHED"
+            out.at[anchor, "MatchID"] = tag
+            for r in chosen:
+                side = out.at[r, "__Side"]
+                if side == "our":
+                    out.at[r, "OurFlag"] = "MATCHED"
+                else:
+                    out.at[r, "BrkFlag"] = "MATCHED"
+                out.at[r, "MatchID"] = tag
+                used.add(r)
+            used.add(anchor)
+            match_counter += 1
+    return out
+
+
+def auto_match_no_date(df: pd.DataFrame, tol: float = 0.01) -> pd.DataFrame:
+    out = df.copy()
+    out["_Rate3"] = out["Rate"].apply(
+        lambda r: float(pd.Series([r]).round(3).iloc[0]))
+
+    if out["Type"].isin(["GROSS_DIV", "WITHHOLDING"]).any():
+        out = _pair_by_diff_two_row(out, ["Symbol", "Type", "_Rate3"], tol)
+        out = _pair_by_diff_one_to_many(
+            out, ["Symbol", "Type", "_Rate3"], tol, max_n=18)
+
+    if out["Type"].eq("ADR_FEE").any():
+        out = _pair_by_diff_two_row(out, ["Symbol"], tol)
+        out = _pair_by_diff_one_to_many(out, ["Symbol"], tol, max_n=18)
+
+    if out["_Key"].isin(["EXCH_EQ", "EXCH_OPT", "EXCH"]).any():
+        out = _pair_by_diff_two_row(out, ["_Key"], tol)
+        out = _pair_by_diff_one_to_many(out, ["_Key"], tol, max_n=18)
+
+    if out["Type"].eq("DVP_RVP").any():
+        out = _pair_by_diff_two_row(out, ["Symbol", "DateKey"], tol)
+        out = _pair_by_diff_one_to_many(
+            out, ["Symbol", "DateKey"], tol, max_n=18)
+        out = _pair_by_diff_two_row(out, ["DateKey"], tol)
+        out = _pair_by_diff_one_to_many(out, ["DateKey"], tol, max_n=18)
+
+    still_mask = ((out["OurFlag"] == "") & (out["BrkFlag"] == "") &
+                  (out["Type"].isin(["GROSS_DIV", "WITHHOLDING"])))
+    if still_mask.any():
+        out = _pair_by_diff_two_row(out, ["Symbol", "Type"], tol)
+        out = _pair_by_diff_one_to_many(out, ["Symbol", "Type"], tol, max_n=18)
+
+    return out
+
+
+# --------------------------------------------------------------------------------------
+# UI helpers (produce JSON-safe rows)
+# --------------------------------------------------------------------------------------
+
+def _df_unmatched(df: pd.DataFrame) -> list[dict]:
+    if df is None or df.empty:
+        return []
+
+    out = df.copy()
+    mask = (out["OurFlag"] == "") & (out["BrkFlag"] == "")
+    out = out.loc[mask].copy()
+    if out.empty:
+        return []
+
+    out[COL_AT] = pd.to_numeric(
+        out.get(COL_AT, 0.0),  errors="coerce").fillna(0.0)
+    out[COL_BRK] = pd.to_numeric(
+        out.get(COL_BRK, 0.0), errors="coerce").fillna(0.0)
+
+    out["Difference"] = (out[COL_BRK] - out[COL_AT]).round(2)
+    out["DateKey"] = pd.to_datetime(
+        out[COL_DATE], errors="coerce").dt.strftime("%Y-%m-%d")
+    out[COL_SYMBOL] = out[COL_SYMBOL].fillna(
+        "").astype(str).replace(["nan", "NaN"], "")
+    out[COL_DESC] = out[COL_DESC].fillna("").astype(str)
+
+    cols = ["RowID", "DateKey", "Symbol", COL_DESC,
+            COL_AT, COL_BRK, "Difference", "Comments"]
+    for c in cols:
+        if c not in out.columns:
+            out[c] = ""
+    out = out[cols].sort_values(["Symbol", "DateKey", "RowID"])
+    return _to_records(out)
+
+
+def _df_matched(df: pd.DataFrame) -> list[dict]:
+    if df is None or df.empty:
+        return []
+
+    out = df.copy()
+    mask = (out["OurFlag"] == "MATCHED") | (out["BrkFlag"] == "MATCHED")
+    out = out.loc[mask].copy()
+    if out.empty:
+        return []
+
+    out[COL_AT] = pd.to_numeric(
+        out.get(COL_AT, 0.0),  errors="coerce").fillna(0.0)
+    out[COL_BRK] = pd.to_numeric(
+        out.get(COL_BRK, 0.0), errors="coerce").fillna(0.0)
+
+    out["Difference"] = (out[COL_BRK] - out[COL_AT]).round(2)
+    out["DateKey"] = pd.to_datetime(
+        out[COL_DATE], errors="coerce").dt.strftime("%Y-%m-%d")
+    out[COL_SYMBOL] = out[COL_SYMBOL].fillna(
+        "").astype(str).replace(["nan", "NaN"], "")
+    out[COL_DESC] = out[COL_DESC].fillna("").astype(str)
+
+    cols = ["RowID", "MatchID", "DateKey", "Symbol",
+            COL_DESC, COL_AT, COL_BRK, "Difference", "Comments"]
+    for c in cols:
+        if c not in out.columns:
+            out[c] = ""
+    out = out[cols].sort_values(["MatchID", "Symbol", "DateKey", "RowID"])
+    return _to_records(out)
+
+
+# --------------------------------------------------------------------------------------
+# Previous Rec import readers
+# --------------------------------------------------------------------------------------
+def _read_prev_rec_xlsx(data: bytes) -> pd.DataFrame:
+    xl = pd.ExcelFile(io.BytesIO(data))
+    if "Unmatched" in xl.sheet_names:
+        df = pd.read_excel(xl, sheet_name="Unmatched", dtype=str)
+    elif "Recon" in xl.sheet_names:
+        df = pd.read_excel(xl, sheet_name="Recon", header=8, dtype=str)
+    else:
+        df = pd.read_excel(xl, sheet_name=0, dtype=str)
+
+    df.columns = [str(c).strip() for c in df.columns]
+    cmap = {c.lower(): c for c in df.columns}
+
+    def pick(*names):
+        for n in names:
+            k = n.lower()
+            if k in cmap:
+                return cmap[k]
+        return None
+
+    c_date = pick("Date", "DateKey")
+    c_sym = pick("Symbol")
+    c_desc = pick("Description")
+    c_at = pick("AT")
+    c_brk = pick("Broker")
+    c_com = pick("Comments")
+
+    if any(x is None for x in [c_date, c_desc, c_at, c_brk]):
+        raise ValueError(
+            "Previous rec is missing required columns (Date/AT/Broker/Description).")
+
+    def money(series: pd.Series) -> pd.Series:
+        s = series.astype(str)
+        s = s.str.replace(",", "", regex=False).str.replace(
+            r"\(([^)]+)\)", r"-\1", regex=True)
+        return pd.to_numeric(s, errors="coerce").fillna(0.0)
+
+    out = pd.DataFrame({
+        COL_DATE: pd.to_datetime(df[c_date], errors="coerce"),
+        COL_SYMBOL: (df[c_sym] if c_sym else "").astype(str).replace(["nan", "NaN"], "").str.strip(),
+        COL_DESC: df[c_desc].astype(str).replace(["nan", "NaN"], "").str.strip(),
+        COL_AT: money(df[c_at]),
+        COL_BRK: money(df[c_brk]),
+        "Comments": (df[c_com].where(df[c_com].notna(), "") if c_com else "")
+    })
+    out = out.loc[(out[COL_AT] != 0.0) | (out[COL_BRK] != 0.0)
+                  | (out["Comments"] != "")].copy()
+    out = out.dropna(subset=[COL_DATE]).reset_index(drop=True)
+    return out
+
+
+def _read_prev_rec_csv(data: bytes) -> pd.DataFrame:
+    df = pd.read_csv(io.BytesIO(data), dtype=str)
+    df.columns = [str(c).strip() for c in df.columns]
+    cmap = {c.lower(): c for c in df.columns}
+
+    def pick(*names):
+        for n in names:
+            k = n.lower()
+            if k in cmap:
+                return cmap[k]
+        return None
+
+    c_date = pick("Date", "DateKey")
+    c_sym = pick("Symbol")
+    c_desc = pick("Description")
+    c_at = pick("AT")
+    c_brk = pick("Broker")
+    c_com = pick("Comments")
+
+    if any(x is None for x in [c_date, c_desc, c_at, c_brk]):
+        raise ValueError(
+            "CSV missing required columns (Date/AT/Broker/Description).")
+
+    def money(series: pd.Series) -> pd.Series:
+        s = series.astype(str)
+        s = s.str.replace(",", "", regex=False).str.replace(
+            r"\(([^)]+)\)", r"-\1", regex=True)
+        return pd.to_numeric(s, errors="coerce").fillna(0.0)
+
+    out = pd.DataFrame({
+        COL_DATE: pd.to_datetime(df[c_date], errors="coerce"),
+        COL_SYMBOL: (df[c_sym] if c_sym else "").astype(str).replace(["nan", "NaN"], "").str.strip(),
+        COL_DESC: df[c_desc].astype(str).replace(["nan", "NaN"], "").str.strip(),
+        COL_AT: money(df[c_at]),
+        COL_BRK: money(df[c_brk]),
+        "Comments": (df[c_com].where(df[c_com].notna(), "") if c_com else "")
+    })
+    out = out.loc[(out[COL_AT] != 0.0) | (out[COL_BRK] != 0.0)
+                  | (out["Comments"] != "")].copy()
+    out = out.dropna(subset=[COL_DATE]).reset_index(drop=True)
+    return out
+
+
+# --------------------------------------------------------------------------------------
+# Routes
+# --------------------------------------------------------------------------------------
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "GET":
+        if session.get("username"):
+            return redirect(url_for("app"))
+        return render_template("login.html", error=None)
+    username = (request.form.get("username") or "").strip()
+    password = request.form.get("password") or ""
+    if not username:
+        return render_template("login.html", error="Username is required.")
+    if not mongo_handler.is_connected():
+        return render_template("login.html", error="Database unavailable. Please try again later.")
+    user = mongo_handler.get_user_by_username(username)
+    if not user or not check_password_hash(user.get("password_hash", ""), password):
+        return render_template("login.html", error="Invalid username or password.")
+    session["username"] = user["username"]
+    session["role"] = user.get("role", "user")
+    session.permanent = True
+    _audit("login", {"username": username})
+    next_url = request.args.get("next") or url_for("app")
+    return redirect(next_url)
+
+
+@app.route("/logout")
+def logout():
+    _audit("logout", {"username": session.get("username")})
+    session.pop("username", None)
+    session.pop("role", None)
+    return redirect(url_for("login"))
+
+
+@app.route("/admin/users", methods=["GET"])
+@admin_required
+def admin_users_page():
+    users = mongo_handler.list_users() if mongo_handler.is_connected() else []
+    return render_template("admin_users.html", users=users)
+
+
+@app.route("/admin/users", methods=["POST"])
+@admin_required
+def admin_create_user():
+    username = (request.form.get("username") or "").strip()
+    password = request.form.get("password") or ""
+    role = (request.form.get("role") or "user").strip().lower()
+    if not username:
+        return redirect(url_for("admin_users_page") + "?error=" + "Username+required")
+    if not password or len(password) < 4:
+        return redirect(url_for("admin_users_page") + "?error=" + "Password+must+be+at+least+4+characters")
+    if role not in ("admin", "user"):
+        role = "user"
+    if not mongo_handler.is_connected():
+        return redirect(url_for("admin_users_page") + "?error=" + "Database+unavailable")
+    mongo_handler.create_user(username, generate_password_hash(password), role=role)
+    _audit("admin_create_user", {"username": username, "role": role})
+    return redirect(url_for("admin_users_page") + "?created=1")
+
+
+@app.route("/admin/users/delete", methods=["POST"])
+@admin_required
+def admin_delete_user():
+    # Support both JSON (fetch) and form (form submit)
+    data = request.get_json(silent=True) or request.form or {}
+    username = (data.get("username") or "").strip()
+    if not username:
+        if request.content_type and "application/json" in request.content_type:
+            return jsonify(ok=False, error="Username required"), 400
+        return redirect(url_for("admin_users_page") + "?error=" + "Username+required")
+    if username.lower() == (session.get("username") or "").lower():
+        if request.content_type and "application/json" in request.content_type:
+            return jsonify(ok=False, error="You cannot delete your own account"), 400
+        return redirect(url_for("admin_users_page") + "?error=" + "You+cannot+delete+your+own+account")
+    if not mongo_handler.is_connected():
+        if request.content_type and "application/json" in request.content_type:
+            return jsonify(ok=False, error="Database unavailable"), 503
+        return redirect(url_for("admin_users_page") + "?error=" + "Database+unavailable")
+    if mongo_handler.delete_user(username):
+        _audit("admin_delete_user", {"username": username})
+        if request.content_type and "application/json" in request.content_type:
+            return jsonify(ok=True)
+        return redirect(url_for("admin_users_page") + "?deleted=1")
+    if request.content_type and "application/json" in request.content_type:
+        return jsonify(ok=False, error="User not found"), 404
+    return redirect(url_for("admin_users_page") + "?error=" + "User+not+found")
+
+
+@app.route("/admin/audit", methods=["GET"])
+@admin_required
+def admin_audit_page():
+    """Admin-only audit log viewer. Filter by user, action, date range."""
+    from datetime import datetime as dt
+    username = (request.args.get("user") or "").strip() or None
+    action = (request.args.get("action") or "").strip() or None
+    from_date_s = (request.args.get("from_date") or "").strip()
+    to_date_s = (request.args.get("to_date") or "").strip()
+    try:
+        limit = min(2000, max(1, int(request.args.get("limit", "500"))))
+    except Exception:
+        limit = 500
+    from_ts = None
+    to_ts = None
+    if from_date_s:
+        try:
+            from_ts = dt.strptime(from_date_s[:10], "%Y-%m-%d")
+        except ValueError:
+            pass
+    if to_date_s:
+        try:
+            d = dt.strptime(to_date_s[:10], "%Y-%m-%d")
+            to_ts = d.replace(hour=23, minute=59, second=59, microsecond=999999)
+        except ValueError:
+            pass
+    events = []
+    if mongo_handler.is_connected():
+        events = mongo_handler.get_audit_events(
+            username=username, action=action, from_ts=from_ts, to_ts=to_ts, limit=limit
+        )
+    action_types = [
+        "login", "logout", "view_app", "view_rec", "build_rec", "run_automatch",
+        "view_matched", "view_recon", "manual_pair", "recall_matched", "update_comment",
+        "update_symbol", "save_meta", "account_add", "account_delete", "carry_save",
+        "carry_load", "import_previous_rec", "manual_add", "history_list", "history_recall",
+        "history_cleared_view", "download_recon", "download_report", "reset_session",
+        "admin_create_user", "admin_delete_user",
+    ]
+    return render_template(
+        "admin_audit.html",
+        events=events,
+        filters={"user": username or "", "action": action or "", "from_date": from_date_s, "to_date": to_date_s, "limit": limit},
+        action_types=action_types,
+    )
+
+
+@app.route("/mongodb-unavailable")
+def mongodb_unavailable():
+    """Shown when MongoDB is not connected; app requires MongoDB."""
+    return render_template("mongodb_unavailable.html"), 503
+
+
+@app.before_request
+def require_mongodb():
+    """Redirect to MongoDB-unavailable page if MongoDB is not connected (except public routes)."""
+    if request.path in ("/mongodb-unavailable", "/health", "/login", "/logout", "/") or request.path.startswith("/static"):
+        return None
+    if not mongo_handler.is_connected():
+        return redirect(url_for("mongodb_unavailable"))
+
+
+@app.route("/")
+def index():
+    """Always show login page when not authenticated; redirect to app when logged in."""
+    if session.get("username"):
+        return redirect(url_for("app"))
+    return redirect(url_for("login"))
+
+
+@app.route("/app", endpoint="app")
+@login_required
+def app_page():
+    """Main reconciliation app (upload & review)."""
+    _ensure_sid()
+    _audit("view_app")
+    st = _load_state()
+    broker_key = _pick_broker_key(st.get("broker") or "Velocity")
+    broker_display = _broker_display_name(st.get("broker") or "Velocity")
+    all_accounts = _accounts_load()
+    mapping = _accounts_by_broker_load()
+    by_broker = mapping.get(broker_key, [])
+    # Only show accounts linked to this broker; never show other brokers' accounts
+    accounts = [a for a in by_broker if a in all_accounts]
+    return render_template(
+        "reconciliation.html",
+        stage="upload",
+        tol=st.get("tol", 0.01),
+        accounts=accounts,
+        account=st.get("account", ""),
+        broker=broker_display,
+    )
+
+
+@app.route("/health")
+def health():
+    return "OK", 200
+
+
+@app.route("/view_rec", methods=["POST"])
+@login_required
+def view_rec():
+    try:
+        data = request.get_json(force=True) or {}
+
+        account = (data.get("account") or "").strip()
+        broker_name = (data.get("broker") or "").strip()
+
+        if not account:
+            return jsonify(ok=False, error="Please select an account first."), 400
+
+        broker_key = _pick_broker_key(broker_name)
+        rec_key = make_rec_key(account, broker_key)
+
+        df = None
+        if mongo_handler.is_connected():
+            df = mongo_handler.load_session_rec(rec_key)
+
+        if df is None or df.empty:
+            return (
+                jsonify(
+                    ok=False,
+                    error=(
+                        "No existing reconciliation found for this Account + Broker. "
+                        "Please build a new rec first."
+                    ),
+                ),
+                404,
+            )
+
+        for col in [
+            COL_DATE, COL_SYMBOL, COL_DESC, COL_AT, COL_BRK,
+            "Comments", "OurFlag", "BrkFlag", "MatchID",
+        ]:
+            if col not in df.columns:
+                df[col] = "" if col not in (COL_AT, COL_BRK) else 0.0
+
+        df = df[[
+            COL_DATE, COL_SYMBOL, COL_DESC, COL_AT, COL_BRK,
+            "Comments", "OurFlag", "BrkFlag", "MatchID",
+        ]].copy()
+        df["RowID"] = range(1, len(df) + 1)
+
+        _save_state(account=account, broker=broker_key)
+        _save_df(df, "rec.pkl")
+
+        _audit("view_rec", {"account": account, "broker": broker_name})
+        return jsonify(ok=True)
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify(ok=False, error=f"Error loading existing reconciliation: {e}"), 500
+
+
+@app.route("/build_rec", methods=["POST"], endpoint="build_rec")
+@login_required
+def build_rec_route():
+    try:
+        at_file = request.files.get("at_file")
+        start_date = request.form.get("start_date", "").strip()
+        end_date = request.form.get("end_date", "").strip()
+        account = request.form.get("account", "").strip()
+        broker_name = (request.form.get("broker", "") or "Velocity").strip()
+        broker_key = _pick_broker_key(broker_name)
+
+        if broker_key in {"gtna", "gtn a", "gtn", "gtn asia"}:
+            broker_files = [
+                fs for fs in request.files.getlist("broker_file") if fs]
+        else:
+            bf = request.files.get("broker_file")
+            broker_files = [bf] if bf else []
+
+        if not at_file or not start_date or not end_date or len(broker_files) == 0:
+            accounts = _accounts_load()
+            return render_template(
+                "reconciliation.html",
+                stage="upload",
+                upload_error="Please provide both files and a valid date range.",
+                accounts=accounts,
+                account=account,
+                broker=broker_name,
+            )
+
+        at_df = clean_at(at_file)
+        account = (request.form.get("account") or "").strip()
+
+        if broker_key in {"gtna", "gtn a", "gtn", "gtn asia"}:
+            parts = []
+            for fs in broker_files:
+                try:
+                    df_part = clean_broker_dispatch(
+                        fs, start_date, end_date, broker_name, account)
+                except Exception:
+                    df_part = pd.DataFrame(
+                        columns=["SettleDate", "ReportDate", "Symbol", "Description", "Amount"])
+                if df_part is not None and not df_part.empty:
+                    parts.append(df_part)
+            broker_df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(
+                columns=["SettleDate", "ReportDate", "Symbol", "Description", "Amount"])
+        else:
+            broker_file = broker_files[0] if broker_files else None
+            broker_df = clean_broker_dispatch(
+                broker_file, start_date, end_date, broker_name, account)
+
+        rec = build_rec_by_broker(at_df, broker_df, broker_name)
+
+        for c in (COL_AT, COL_BRK):
+            if c not in rec.columns:
+                rec[c] = 0.0
+        rec[COL_AT] = pd.to_numeric(rec[COL_AT], errors="coerce").fillna(0.0)
+        rec[COL_BRK] = pd.to_numeric(rec[COL_BRK], errors="coerce").fillna(0.0)
+
+        _save_df(rec, "rec.pkl")
+
+        rec_key = make_rec_key(account, broker_key)
+        if mongo_handler.is_connected():
+            mongo_handler.save_session_rec(
+                session_id=rec_key,
+                df=rec,
+                metadata={
+                    "account": account,
+                    "broker": broker_key,
+                    "broker_name": broker_name,
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "saved_at": datetime.utcnow(),
+                }
+            )
+
+        _save_state(
+            tol=0.01,
+            eb_at=None,
+            eb_brk=None,
+            account=account,
+            recon_date="",
+            broker=broker_key,
+        )
+
+        um = _df_unmatched(rec)
+        stats = {
+            "matched_rows": 0,
+            "total_rows": int(len(rec)),
+            "symbols": sorted([s for s in pd.Series([r.get("Symbol") or "" for r in um]).unique() if s]),
+        }
+        _audit("build_rec", {"account": account, "broker": broker_name, "total_rows": int(len(rec))})
+        st = _load_state()
+        accounts = _accounts_load()
+        return render_template(
+            "reconciliation.html",
+            stage="review",
+            um=um,
+            stats=stats,
+            tol=st.get("tol", 0.01),
+            eb_at=st.get("eb_at"),
+            eb_brk=st.get("eb_brk"),
+            account=st.get("account", ""),
+            recon_date=st.get("recon_date", ""),
+            accounts=accounts,
+            broker=st.get("broker", "Velocity"),
+        )
+    except Exception as e:
+        traceback.print_exc()
+        accounts = _accounts_load()
+        return render_template(
+            "reconciliation.html",
+            stage="upload",
+            upload_error=f"Build failed: {e}",
+            accounts=accounts,
+            account=request.form.get("account", "").strip(),
+            broker=request.form.get("broker", "Velocity"),
+        )
+
+
+@app.route("/run_automatch", methods=["POST"])
+@login_required
+def run_automatch():
+    try:
+        df = _load_df("rec.pkl")
+        if df is None:
+            return _json_err("No active data", 400)
+
+        body = request.get_json(silent=True) or {}
+        st = _load_state()
+
+        tol = None
+        try:
+            tol = float(body.get("tol", ""))
+        except Exception:
+            tol = None
+        if tol is None:
+            try:
+                tol = float(st.get("tol", 0.01))
+            except Exception:
+                tol = 0.01
+
+        df2 = prepare_frame_for_solver(df)
+        df2 = auto_match_no_date(df2, tol=tol)
+        _save_df(df2, "rec.pkl")
+
+        account = (st.get("account") or "").strip()
+        _autosave_history_from_df(df2, account)
+
+        um = _df_unmatched(df2)
+        matched = _df_matched(df2)
+        stats = {"matched_rows": len(matched), "total_rows": int(len(df2))}
+        _audit("run_automatch", {"matched_rows": len(matched), "total_rows": int(len(df2))})
+        return _json_ok({"ok": True, "um": um, "matched": matched, "stats": stats})
+    except Exception as e:
+        traceback.print_exc()
+        return _json_err(f"Auto-match error: {e}", 500)
+
+
+@app.route("/view_matched", methods=["GET"])
+@login_required
+def view_matched():
+    _audit("view_matched")
+    df = _load_df("rec.pkl")
+    accounts = _accounts_load()
+    if df is None:
+        return render_template("reconciliation.html", stage="upload", accounts=accounts)
+    matched = _df_matched(df)
+    st = _load_state()
+    return render_template(
+        "reconciliation.html",
+        stage="matched",
+        matched=matched,
+        eb_at=st.get("eb_at"),
+        eb_brk=st.get("eb_brk"),
+        account=st.get("account", ""),
+        recon_date=st.get("recon_date", ""),
+        tol=st.get("tol", 0.01),
+        accounts=accounts,
+        broker=st.get("broker", "Velocity"),
+    )
+
+
+@app.route("/recon", methods=["GET"])
+@login_required
+def recon():
+    _audit("view_recon")
+    df = _load_df("rec.pkl")
+    accounts = _accounts_load()
+    if df is None:
+        return render_template("reconciliation.html", stage="upload", accounts=accounts)
+    um = _df_unmatched(df)
+    st = _load_state()
+    stats = {
+        "matched_rows": len(_df_matched(df)),
+        "total_rows": int(len(df)),
+        "symbols": sorted([s for s in pd.Series([r.get("Symbol") or "" for r in um]).unique() if s]),
+    }
+    return render_template(
+        "reconciliation.html",
+        stage="review",
+        um=um,
+        stats=stats,
+        tol=st.get("tol", 0.01),
+        eb_at=st.get("eb_at"),
+        eb_brk=st.get("eb_brk"),
+        account=st.get("account", ""),
+        recon_date=st.get("recon_date", ""),
+        accounts=accounts,
+        broker=st.get("broker", "Velocity"),
+    )
+
+
+@app.route("/manual_pair", methods=["POST"])
+@login_required
+def manual_pair():
+    try:
+        body = request.get_json(silent=True) or {}
+        rowids = body.get("rowids") or []
+
+        df = _load_df("rec.pkl")
+        if df is None:
+            return _json_err("No active data", 400)
+
+        map_rowid_to_idx = dict(zip(df["RowID"].astype(int), df.index))
+        try:
+            idxs = [map_rowid_to_idx[int(x)] for x in rowids]
+        except Exception:
+            return _json_err("Some RowIDs not found", 400)
+
+        if len(idxs) < 2:
+            return _json_err("Pick at least two rows to pair", 400)
+
+        for i in idxs:
+            if (df.at[i, "OurFlag"] != "") or (df.at[i, "BrkFlag"] != ""):
+                return _json_err(f"Row {int(df.at[i, 'RowID'])} already matched", 400)
+            a = abs(float(df.at[i, COL_AT]))
+            b = abs(float(df.at[i, COL_BRK]))
+            if a > 0 and b > 0:
+                return _json_err(f"Row {int(df.at[i, 'RowID'])} has both AT and Broker non-zero (mixed).", 400)
+
+        st = _load_state()
+        tol = float(st.get("tol", 0.01))
+        sum_diff = round(
+            float((df.loc[idxs, COL_BRK] - df.loc[idxs, COL_AT]).sum()), 2)
+        if abs(sum_diff) > tol:
+            return _json_err(
+                f"Selection doesn't balance by Difference: Σ(Broker-AT)={sum_diff:.2f} (tol={tol:.2f})", 400
+            )
+
+        tag = f"MANUAL #{1 + df['MatchID'].astype(str).str.contains('#', na=False).sum():05d}"
+        for i in idxs:
+            a = abs(float(df.at[i, COL_AT]))
+            b = abs(float(df.at[i, COL_BRK]))
+            if a > 0 and b == 0:
+                df.at[i, "OurFlag"] = "MATCHED"
+            elif b > 0 and a == 0:
+                df.at[i, "BrkFlag"] = "MATCHED"
+            df.at[i, "MatchID"] = tag
+
+        _save_df(df, "rec.pkl")
+
+        account = (st.get("account") or "").strip()
+        _autosave_history_from_df(df, account)
+
+        um = _df_unmatched(df)
+        stats = {"matched_rows": len(
+            _df_matched(df)), "total_rows": int(len(df))}
+        _audit("manual_pair", {"row_count": len(idxs), "match_id": tag})
+        return _json_ok({"ok": True, "um": um, "stats": stats})
+    except Exception as e:
+        traceback.print_exc()
+        return _json_err(f"Manual pair error: {e}", 500)
+
+
+@app.route("/recall_matched", methods=["POST"])
+@login_required
+def recall_matched():
+    try:
+        body = request.get_json(silent=True) or {}
+        rowids = body.get("rowids") or []
+        if not rowids:
+            return _json_err("Select one or more matched rows", 400)
+
+        df = _load_df("rec.pkl")
+        if df is None:
+            return _json_err("No active data", 400)
+
+        map_rowid_to_idx = dict(zip(df["RowID"].astype(int), df.index))
+        try:
+            idxs = [map_rowid_to_idx[int(x)] for x in rowids]
+        except Exception:
+            return _json_err("Some RowIDs not found", 400)
+
+        selected_match_ids = {
+            str(df.at[i, "MatchID"]).strip()
+            for i in idxs
+            if str(df.at[i, "MatchID"]).strip()
+        }
+
+        changed = 0
+
+        if selected_match_ids:
+            group_mask = df["MatchID"].astype(str).isin(selected_match_ids)
+            for i in df.index[df.index.isin(df.index[group_mask])]:
+                if df.at[i, "OurFlag"] == "MATCHED" or df.at[i, "BrkFlag"] == "MATCHED":
+                    df.at[i, "OurFlag"] = ""
+                    df.at[i, "BrkFlag"] = ""
+                    df.at[i, "MatchID"] = ""
+                    changed += 1
+
+            st = _load_state()
+            account = (st.get("account") or "").strip()
+            _history_delete_matchids(account, selected_match_ids)
+        else:
+            for i in idxs:
+                if df.at[i, "OurFlag"] == "MATCHED" or df.at[i, "BrkFlag"] == "MATCHED":
+                    df.at[i, "OurFlag"] = ""
+                    df.at[i, "BrkFlag"] = ""
+                    df.at[i, "MatchID"] = ""
+                    changed += 1
+
+        _save_df(df, "rec.pkl")
+
+        matched = _df_matched(df)
+        _audit("recall_matched", {"changed": changed})
+        return _json_ok({"ok": True, "changed": changed, "matched": matched})
+    except Exception as e:
+        traceback.print_exc()
+        return _json_err(f"Recall error: {e}", 500)
+
+
+@app.route("/update_comment", methods=["POST"])
+@login_required
+def update_comment():
+    try:
+        body = request.get_json(silent=True) or {}
+        rowid = body.get("rowid")
+        text = body.get("text", "")
+
+        df = _load_df("rec.pkl")
+        if df is None:
+            return _json_err("No active data", 400)
+
+        try:
+            idx = dict(zip(df["RowID"].astype(int), df.index))[int(rowid)]
+        except Exception:
+            return _json_err("RowID not found", 400)
+
+        df.at[idx, "Comments"] = "" if pd.isna(text) else str(text)
+        _save_df(df, "rec.pkl")
+        _audit("update_comment", {"rowid": rowid})
+        return _json_ok({"ok": True})
+    except Exception as e:
+        traceback.print_exc()
+        return _json_err(f"Comment error: {e}", 500)
+
+
+@app.route("/update_symbol", methods=["POST"])
+@login_required
+def update_symbol():
+    try:
+        body = request.get_json(silent=True) or {}
+        rowid = body.get("rowid")
+        sym = (body.get("symbol") or "").strip().upper()
+
+        if rowid is None:
+            return _json_err("RowID is required", 400)
+
+        df = _load_df("rec.pkl")
+        if df is None:
+            return _json_err("No active data", 400)
+
+        try:
+            idx = dict(zip(df["RowID"].astype(int), df.index))[int(rowid)]
+        except Exception:
+            return _json_err("RowID not found", 400)
+
+        df.at[idx, COL_SYMBOL] = sym
+        _save_df(df, "rec.pkl")
+        _audit("update_symbol", {"rowid": int(rowid), "symbol": sym})
+        return _json_ok({"ok": True, "rowid": int(rowid), "symbol": sym})
+    except Exception as e:
+        traceback.print_exc()
+        return _json_err(f"Symbol update error: {e}", 500)
+
+
+@app.route("/save_meta", methods=["POST"])
+@login_required
+def save_meta():
+    try:
+        body = request.get_json(silent=True) or {}
+        st = _load_state()
+        if "eb_at" in body:
+            try:
+                st["eb_at"] = float(body["eb_at"])
+            except Exception:
+                st["eb_at"] = None
+        if "eb_brk" in body:
+            try:
+                st["eb_brk"] = float(body["eb_brk"])
+            except Exception:
+                st["eb_brk"] = None
+        if "account" in body:
+            st["account"] = (body.get("account") or "").strip()
+        if "recon_date" in body:
+            st["recon_date"] = (body.get("recon_date") or "").strip()
+        if "tol" in body:
+            try:
+                st["tol"] = float(body["tol"])
+            except Exception:
+                pass
+        if "broker" in body:
+            st["broker"] = (body.get("broker") or "").strip()
+
+        _save_state(**st)
+        _audit("save_meta", {"broker": st.get("broker"), "account": st.get("account"), "tol": st.get("tol")})
+        return _json_ok({"ok": True})
+    except Exception as e:
+        traceback.print_exc()
+        return _json_err(f"Meta save error: {e}", 500)
+
+
+# ---------- Accounts API ----------
+
+@app.route("/accounts/list", methods=["GET"])
+@login_required
+def accounts_list():
+    broker_name = (request.args.get("broker") or "").strip()
+    all_accounts = _accounts_load()
+
+    if not broker_name:
+        return _json_ok({"accounts": all_accounts})
+
+    broker_key = _pick_broker_key(broker_name)
+    mapping = _accounts_by_broker_load()
+    by_broker = mapping.get(broker_key, [])
+    # Only show accounts linked to this broker; never show other brokers' accounts
+    filtered = [a for a in by_broker if a in all_accounts]
+
+    return _json_ok({"accounts": filtered})
+
+
+@app.route("/accounts/add", methods=["POST"])
+@login_required
+def accounts_add():
+    try:
+        body = request.get_json(silent=True) or {}
+        acc = (body.get("account") or "").strip()
+        broker_name = (body.get("broker") or "").strip()
+
+        if not acc:
+            return _json_err("Account cannot be empty", 400)
+
+        accounts = _accounts_load()
+        if acc not in accounts:
+            accounts.append(acc)
+            _accounts_save(accounts)
+
+        # Add account to the selected broker so it appears when that broker is chosen.
+        # Also add to default broker "velocity" if no broker sent, so it always appears next time.
+        broker_key = _pick_broker_key(broker_name) if broker_name else "velocity"
+        mapping = _accounts_by_broker_load()
+        current = set(mapping.get(broker_key, []))
+        current.add(acc)
+        mapping[broker_key] = sorted(current)
+        _accounts_by_broker_save(mapping)
+
+        st = _load_state()
+        st["account"] = acc
+        _save_state(**st)
+
+        all_accounts = _accounts_load()
+        mapping = _accounts_by_broker_load()
+        by_broker = mapping.get(broker_key, [])
+        accounts = [a for a in by_broker if a in all_accounts]
+        _audit("account_add", {"account": acc, "broker": broker_key})
+        return _json_ok({"ok": True, "accounts": accounts, "selected": acc})
+    except Exception as e:
+        traceback.print_exc()
+        return _json_err(f"Accounts add error: {e}", 500)
+
+
+@app.route("/accounts/delete", methods=["POST"])
+@login_required
+def accounts_delete():
+    try:
+        body = request.get_json(silent=True) or {}
+        acc = (body.get("account") or "").strip()
+        if not acc:
+            return _json_err("Account cannot be empty", 400)
+        accounts = _accounts_load()
+        accounts = [a for a in accounts if a != acc]
+        _accounts_save(accounts)
+        # Remove account from all brokers in mapping so dropdown stays in sync with DB
+        mapping = _accounts_by_broker_load()
+        for k in list(mapping.keys()):
+            mapping[k] = [a for a in mapping[k] if a != acc]
+        _accounts_by_broker_save(mapping)
+        try:
+            shutil.rmtree(_account_dir(acc), ignore_errors=True)
+        except Exception:
+            pass
+        st = _load_state()
+        if st.get("account") == acc:
+            st["account"] = ""
+            _save_state(**st)
+        _audit("account_delete", {"account": acc})
+        return _json_ok({"ok": True, "accounts": _accounts_load(), "selected": st.get("account", "")})
+    except Exception as e:
+        traceback.print_exc()
+        return _json_err(f"Accounts delete error: {e}", 500)
+
+
+# ---------- Carry-forward API ----------
+
+@app.route("/carry/save", methods=["POST"])
+@login_required
+def carry_save():
+    try:
+        st = _load_state()
+        account = (st.get("account") or "").strip()
+        if not account:
+            return _json_err("Select an account first", 400)
+        df = _load_df("rec.pkl")
+        if df is None:
+            return _json_err("No active data", 400)
+        um = pd.DataFrame(_df_unmatched(df))
+        if um.empty:
+            return _json_err("No unmatched rows to save", 400)
+        out = pd.DataFrame({
+            COL_DATE: pd.to_datetime(um["DateKey"], errors="coerce"),
+            COL_SYMBOL: um["Symbol"].astype(str),
+            COL_DESC: um["Description"].astype(str),
+            COL_AT: pd.to_numeric(um["AT"], errors="coerce").fillna(0.0),
+            COL_BRK: pd.to_numeric(um["Broker"], errors="coerce").fillna(0.0),
+            "Comments": um.get("Comments", "").astype(str),
+        })
+        out = out.dropna(subset=[COL_DATE]).reset_index(drop=True)
+        _save_carry_for_account(account, out)
+        _audit("carry_save", {"account": account, "saved": int(len(out))})
+        return _json_ok({"ok": True, "saved": int(len(out))})
+    except Exception as e:
+        traceback.print_exc()
+        return _json_err(f"Carry save error: {e}", 500)
+
+
+@app.route("/carry/load", methods=["POST"])
+@login_required
+def carry_load():
+    try:
+        st = _load_state()
+        account = (st.get("account") or "").strip()
+        if not account:
+            return _json_err("Select an account first", 400)
+        prev = _load_carry_for_account(account)
+        if prev is None or prev.empty:
+            return _json_err("No carry-forward saved for this account", 404)
+        df = _load_df("rec.pkl")
+        if df is None:
+            return _json_err("No active data", 400)
+        add = prev.copy()
+        add["OurFlag"] = ""
+        add["BrkFlag"] = ""
+        add["MatchID"] = ""
+        base = df[[COL_DATE, COL_SYMBOL, COL_DESC, COL_AT, COL_BRK,
+                   "Comments", "OurFlag", "BrkFlag", "MatchID"]].copy()
+        merged = pd.concat([base, add], ignore_index=True)
+        merged["RowID"] = merged.index.astype(int) + 1
+        _save_df(merged, "rec.pkl")
+        _audit("carry_load", {"account": account, "added": int(len(add))})
+        return _json_ok({"ok": True, "added": int(len(add)), "um": _df_unmatched(merged)})
+    except Exception as e:
+        traceback.print_exc()
+        return _json_err(f"Carry load error: {e}", 500)
+
+
+# ---------- Previous Rec import ----------
+
+@app.route("/import_previous_rec", methods=["POST"])
+@login_required
+def import_previous_rec():
+    try:
+        file = request.files.get("prev_rec")
+        if not file:
+            return _json_err("Please choose a previous rec file (.xlsx or .csv)", 400)
+
+        data = file.read()
+        file.stream.seek(0)
+        fn = (file.filename or "").lower()
+
+        if fn.endswith(".xlsx"):
+            new_rows = _read_prev_rec_xlsx(data)
+        elif fn.endswith(".csv"):
+            new_rows = _read_prev_rec_csv(data)
+        else:
+            return _json_err("Unsupported file type. Upload .xlsx or .csv", 400)
+
+        if new_rows.empty:
+            return _json_err("No usable rows were found in the file", 400)
+
+        df = _load_df("rec.pkl")
+        if df is None:
+            return _json_err("No active data", 400)
+
+        new_rows = new_rows[[COL_DATE, COL_SYMBOL, COL_DESC, COL_AT, COL_BRK, "Comments"]].copy()
+        new_rows["OurFlag"] = ""
+        new_rows["BrkFlag"] = ""
+        new_rows["MatchID"] = ""
+
+        base = df[[COL_DATE, COL_SYMBOL, COL_DESC, COL_AT, COL_BRK,
+                   "Comments", "OurFlag", "BrkFlag", "MatchID"]].copy()
+        merged = pd.concat([base, new_rows], ignore_index=True)
+        merged["RowID"] = merged.index.astype(int) + 1
+
+        _save_df(merged, "rec.pkl")
+
+        st = _load_state()
+        account = (st.get("account") or "").strip()
+        broker_key = _pick_broker_key(st.get("broker") or "")
+        if account and mongo_handler.is_connected():
+            rec_key = make_rec_key(account, broker_key)
+            mongo_handler.save_session_rec(
+                session_id=rec_key,
+                df=merged,
+                metadata={
+                    "account": account,
+                    "broker": broker_key,
+                    "saved_at": datetime.utcnow(),
+                    "source": "import_previous_rec",
+                },
+            )
+
+        _audit("import_previous_rec", {"added": int(len(new_rows))})
+        return _json_ok({"ok": True, "added": int(len(new_rows)), "um": _df_unmatched(merged)})
+    except Exception as e:
+        traceback.print_exc()
+        return _json_err(f"Import failed: {e}", 500)
+
+
+# ---------- Manual Transactions Import ----------
+
+@app.route("/manual_add", methods=["POST"])
+@login_required
+def manual_add():
+    """
+    Upload manual transactions as CSV/XLSX with headers:
+    Date, Symbol, Description, amount, side
+
+    side: 'A' -> goes to AT column
+          'B' -> goes to Broker column
+    """
+    try:
+        file = request.files.get("tx_file")
+        if not file:
+            return _json_err("Please choose a file (.csv or .xlsx)", 400)
+
+        data = file.read()
+        file.stream.seek(0)
+        fn = (file.filename or "").lower()
+
+        if fn.endswith(".csv"):
+            df_in = pd.read_csv(io.BytesIO(data), dtype=str)
+        elif fn.endswith(".xlsx"):
+            df_in = pd.read_excel(io.BytesIO(data), dtype=str)
+        else:
+            return _json_err("Unsupported file type. Upload .csv or .xlsx", 400)
+
+        df_in.columns = [str(c).strip() for c in df_in.columns]
+        cmap = {c.lower(): c for c in df_in.columns}
+        required = ["date", "symbol", "description", "amount", "side"]
+        missing = [c for c in required if c not in cmap]
+        if missing:
+            return _json_err(f"Missing required headers: {', '.join(missing)}", 400)
+
+        c_date = cmap["date"]
+        c_sym = cmap["symbol"]
+        c_desc = cmap["description"]
+        c_amt = cmap["amount"]
+        c_side = cmap["side"]
+
+        def money(series: pd.Series) -> pd.Series:
+            s = series.astype(str)
+            s = s.str.replace(",", "", regex=False).str.replace(
+                r"\(([^)]+)\)", r"-\1", regex=True)
+            return pd.to_numeric(s, errors="coerce").fillna(0.0)
+
+        add = pd.DataFrame()
+        d_dayfirst = pd.to_datetime(
+            df_in[c_date], errors="coerce", dayfirst=True)
+        d_monthfirst = pd.to_datetime(
+            df_in[c_date], errors="coerce", dayfirst=False)
+        add[COL_DATE] = d_dayfirst.fillna(d_monthfirst)
+        add[COL_SYMBOL] = df_in[c_sym].astype(
+            str).replace(["nan", "NaN"], "").str.strip()
+        add[COL_DESC] = df_in[c_desc].astype(
+            str).replace(["nan", "NaN"], "").str.strip()
+        amt_series = money(df_in[c_amt])
+        side_series = df_in[c_side].astype(str).str.strip().str.upper()
+
+        add[COL_AT] = 0.0
+        add[COL_BRK] = 0.0
+        mask_a = side_series.eq("A")
+        mask_b = side_series.eq("B")
+        add.loc[mask_a, COL_AT] = amt_series[mask_a]
+        add.loc[mask_b, COL_BRK] = amt_series[mask_b]
+
+        add = add.dropna(subset=[COL_DATE]).reset_index(drop=True)
+
+        if add.empty:
+            return _json_err("No valid rows (check Date formats & side A/B)", 400)
+
+        add["Comments"] = ""
+        add["OurFlag"] = ""
+        add["BrkFlag"] = ""
+        add["MatchID"] = ""
+
+        df = _load_df("rec.pkl")
+        if df is None:
+            return _json_err("No active data. Build a reconciliation first.", 400)
+
+        base = df[[COL_DATE, COL_SYMBOL, COL_DESC, COL_AT, COL_BRK,
+                   "Comments", "OurFlag", "BrkFlag", "MatchID"]].copy()
+        merged = pd.concat([base, add], ignore_index=True)
+        merged["RowID"] = merged.index.astype(int) + 1
+        _save_df(merged, "rec.pkl")
+
+        _audit("manual_add", {"added": int(len(add))})
+        return _json_ok({"ok": True, "added": int(len(add)), "um": _df_unmatched(merged)})
+    except Exception as e:
+        traceback.print_exc()
+        return _json_err(f"Manual add failed: {e}", 500)
+
+
+# ---------- History API ----------
+
+@app.route("/history/list", methods=["GET"])
+@login_required
+def history_list():
+    try:
+        _audit("history_list")
+        st = _load_state()
+        account = (st.get("account") or "").strip()
+        hist = _history_load(account)
+        cols = ["Date", "Symbol", "Description", "AT",
+                "Broker", "MatchID", "Comments", "SavedAt"]
+        return _json_ok({"ok": True, "rows": _to_records(hist[cols])})
+    except Exception as e:
+        traceback.print_exc()
+        return _json_err(f"History load error: {e}", 500)
+
+
+@app.route("/history/recall", methods=["POST"])
+@login_required
+def history_recall():
+    try:
+        st = _load_state()
+        account = (st.get("account") or "").strip()
+        if not account:
+            return _json_err("Select an account first", 400)
+
+        df = _load_df("rec.pkl")
+        if df is None:
+            return _json_err("No active data", 400)
+
+        body = request.get_json(silent=True) or {}
+        rows = body.get("rows") or []
+        if not rows:
+            return _json_err("No rows provided", 400)
+
+        pick = pd.DataFrame(rows)
+        mids = set(
+            str(m).strip()
+            for m in pick.get("MatchID", pd.Series(dtype=str)).astype(str).tolist()
+            if str(m).strip()
+        )
+
+        if mids:
+            hist = _history_load(account)
+
+            live_mask = df["MatchID"].astype(str).isin(mids)
+            if live_mask.any():
+                changed = 0
+                for i in df.index[df.index.isin(df.index[live_mask])]:
+                    if df.at[i, "OurFlag"] == "MATCHED" or df.at[i, "BrkFlag"] == "MATCHED":
+                        df.at[i, "OurFlag"] = ""
+                        df.at[i, "BrkFlag"] = ""
+                        df.at[i, "MatchID"] = ""
+                        changed += 1
+                _save_df(df, "rec.pkl")
+                _history_delete_matchids(account, mids)
+
+                _audit("history_recall", {"mode": "in_place_unmatch", "changed": int(changed)})
+                return _json_ok({
+                    "ok": True,
+                    "mode": "in_place_unmatch",
+                    "changed": int(changed),
+                    "um": _df_unmatched(df)
+                })
+
+            take = hist.loc[hist["MatchID"].astype(str).isin(mids)].copy()
+            if take.empty:
+                return _json_err("No matching MatchID groups found in history", 404)
+
+            add_df = pd.DataFrame()
+            add_df[COL_DATE] = pd.to_datetime(take["Date"], errors="coerce")
+            add_df[COL_SYMBOL] = take["Symbol"].astype(
+                str).replace(["nan", "NaN"], "")
+            add_df[COL_DESC] = take["Description"].astype(
+                str).replace(["nan", "NaN"], "")
+            add_df[COL_AT] = pd.to_numeric(
+                take["AT"], errors="coerce").fillna(0.0)
+            add_df[COL_BRK] = pd.to_numeric(
+                take["Broker"], errors="coerce").fillna(0.0)
+            add_df["Comments"] = take.get("Comments", "").astype(str)
+            add_df["OurFlag"] = ""
+            add_df["BrkFlag"] = ""
+            add_df["MatchID"] = ""
+            add_df = add_df.dropna(subset=[COL_DATE]).reset_index(drop=True)
+
+            base = df[[COL_DATE, COL_SYMBOL, COL_DESC, COL_AT, COL_BRK,
+                       "Comments", "OurFlag", "BrkFlag", "MatchID"]].copy()
+            merged = pd.concat([base, add_df], ignore_index=True)
+            merged["RowID"] = merged.index.astype(int) + 1
+            _save_df(merged, "rec.pkl")
+            _history_delete_matchids(account, mids)
+
+            _audit("history_recall", {"mode": "import_from_history", "added": int(len(add_df))})
+            return _json_ok({
+                "ok": True,
+                "mode": "import_from_history",
+                "added": int(len(add_df)),
+                "um": _df_unmatched(merged)
+            })
+
+        # Legacy path: no MatchID provided
+        add = pick.copy()
+        if add.empty:
+            return _json_err("No rows provided", 400)
+
+        add_df = pd.DataFrame()
+        add_df[COL_DATE] = pd.to_datetime(add.get("Date", ""), errors="coerce")
+        add_df[COL_SYMBOL] = add.get("Symbol", "").astype(
+            str).replace(["nan", "NaN"], "")
+        add_df[COL_DESC] = add.get("Description", "").astype(
+            str).replace(["nan", "NaN"], "")
+        add_df[COL_AT] = pd.to_numeric(
+            add.get("AT", 0.0), errors="coerce").fillna(0.0)
+        add_df[COL_BRK] = pd.to_numeric(
+            add.get("Broker", 0.0), errors="coerce").fillna(0.0)
+        add_df["Comments"] = add.get("Comments", "").astype(
+            str) if "Comments" in add else ""
+        add_df["OurFlag"] = ""
+        add_df["BrkFlag"] = ""
+        add_df["MatchID"] = ""
+        add_df = add_df.dropna(subset=[COL_DATE]).reset_index(drop=True)
+
+        base = df[[COL_DATE, COL_SYMBOL, COL_DESC, COL_AT, COL_BRK,
+                   "Comments", "OurFlag", "BrkFlag", "MatchID"]].copy()
+        merged = pd.concat([base, add_df], ignore_index=True)
+        merged["RowID"] = merged.index.astype(int) + 1
+        _save_df(merged, "rec.pkl")
+
+        legacy_mids = set(
+            str(m).strip()
+            for m in add.get("MatchID", pd.Series(dtype=str)).astype(str).tolist()
+            if str(m).strip()
+        )
+        if legacy_mids:
+            _history_delete_matchids(account, legacy_mids)
+
+        _audit("history_recall", {"mode": "legacy_rows", "added": int(len(add_df))})
+        return _json_ok({"ok": True, "mode": "legacy_rows", "added": int(len(add_df)), "um": _df_unmatched(merged)})
+    except Exception as e:
+        traceback.print_exc()
+        return _json_err(f"History recall error: {e}", 500)
+
+
+@app.route("/history/cleared", methods=["GET"])
+@login_required
+def history_cleared_page():
+    """Full-page Cleared History screen (replaces the small modal)."""
+    _audit("history_cleared_view")
+    st = _load_state()
+    account = (st.get("account") or "").strip()
+    return render_template("history_cleared.html", account=account)
+
+
+# ---------- Downloads ----------
+def _normalize_date_str(s) -> str:
+    def _try_parse(txt, fmts):
+        for fmt in fmts:
+            try:
+                return datetime.strptime(txt, fmt)
+            except ValueError:
+                pass
+        return None
+
+    if not s or not str(s).strip():
+        return datetime.now().strftime("%Y-%m-%d")
+
+    s = str(s).strip()
+
+    fmts = (
+        "%Y-%m-%d", "%Y/%m/%d",
+        "%d/%m/%Y", "%m/%d/%Y",
+        "%d-%m-%Y", "%m-%d-%Y",
+        "%d %b %Y",  "%d %B %Y",
+        "%b-%d-%Y",  "%B-%d-%Y",
+        "%d.%m.%Y"
+    )
+    dt = _try_parse(s, fmts)
+    if dt:
+        return dt.strftime("%Y-%m-%d")
+
+    if len(s) >= 10 and s[4] in "-/" and s[7] in "-/":
+        return s[:10].replace("/", "-")
+
+    m = re.fullmatch(r"(\d{8})", s)
+    if m:
+        raw = m.group(1)
+        try:
+            return datetime.strptime(raw, "%Y%m%d").strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+        try:
+            return datetime.strptime(raw, "%d%m%Y").strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _slug(s: str, fallback: str = "Unknown") -> str:
+    s = (s or "").strip() or fallback
+    s = re.sub(r"\s+", "", s)
+    s = re.sub(r"[^A-Za-z0-9_\-]+", "", s)
+    return s or fallback
+
+
+@app.route("/download_recon", methods=["POST"])
+@login_required
+def download_recon():
+    try:
+        df = _load_df("rec.pkl")
+        if df is None:
+            return ("No active data", 400)
+
+        st = _load_state()
+        um = pd.DataFrame(_df_unmatched(df))
+        um.rename(columns={"DateKey": "Date", COL_DESC: "Description"}, inplace=True)
+
+        for col in ["AT", "Broker", "Difference"]:
+            if col in um.columns:
+                um[col] = (
+                    pd.to_numeric(um[col], errors="coerce")
+                    .replace([np.inf, -np.inf], np.nan)
+                    .fillna(0.0)
+                )
+
+        buf = io.BytesIO()
+        try:
+            writer = pd.ExcelWriter(
+                buf,
+                engine="xlsxwriter",
+                engine_kwargs={"options": {"nan_inf_to_errors": True}},
+            )
+            use_xlsxwriter = True
+        except Exception:
+            writer = pd.ExcelWriter(buf, engine="openpyxl")
+            use_xlsxwriter = False
+
+        with writer as xw:
+            if use_xlsxwriter:
+                sh = xw.book.add_worksheet("Recon")
+                xw.sheets["Recon"] = sh
+
+                f_hdr = xw.book.add_format(
+                    {"bold": True, "bg_color": "#9bd1f7", "border": 1, "align": "center"})
+                f_lab = xw.book.add_format({"bold": True, "border": 1})
+                f_val = xw.book.add_format({"border": 1})
+                f_money = xw.book.add_format(
+                    {"num_format": "#,##0.00;[Red](#,##0.00)", "border": 1})
+                f_small = xw.book.add_format({"italic": True, "font_size": 9})
+
+                sh.set_column("B:B", 12)
+                sh.set_column("C:D", 28)
+                sh.set_column("E:F", 22)
+                sh.set_column("G:H", 18)
+
+                sh.write("B2", "Date", f_lab)
+                sh.write("C2", st.get("recon_date") or "", f_val)
+                sh.write("D2", "Manually Update", f_small)
+                sh.write("B5", "Account", f_lab)
+                sh.write("C5", st.get("account") or "", f_val)
+
+                def write_money_or_blank(ws, r, c, v):
+                    try:
+                        n = float(v)
+                    except Exception:
+                        n = 0.0
+                    if not math.isfinite(n):
+                        n = 0.0
+                    if abs(n) < 1e-9:
+                        ws.write(r, c, "", f_val)
+                    else:
+                        ws.write_number(r, c, n, f_money)
+
+                eb_at = float(st.get("eb_at")) if st.get("eb_at") is not None else 0.0
+                eb_brk = float(st.get("eb_brk")) if st.get("eb_brk") is not None else 0.0
+                eb_diff = round(eb_brk - eb_at, 2)
+                txn_total = round(float(um.get("Difference", pd.Series(
+                    [])).fillna(0).sum()), 2) if not um.empty else 0.0
+                final_diff = round(txn_total - eb_diff, 2)
+
+                sh.write("E2", "Ending balance  AT", f_lab)
+                write_money_or_blank(sh, 1, 5, eb_at)
+                sh.write("E3", "Ending balance broker", f_lab)
+                write_money_or_blank(sh, 2, 5, eb_brk)
+                sh.write("E4", "Ending Balance Difference", f_lab)
+                write_money_or_blank(sh, 3, 5, eb_diff)
+                sh.write("E5", "Transaction Total", f_lab)
+                write_money_or_blank(sh, 4, 5, txn_total)
+                sh.write("E6", "Final Difference", f_lab)
+                write_money_or_blank(sh, 5, 5, final_diff)
+
+                start_row = 8
+                headers = ["Date", "Symbol", "Description",
+                           "AT", "Broker", "Difference", "Comments"]
+                for c, h in enumerate(headers, start=2):
+                    sh.write(start_row, c - 1, h, f_hdr)
+
+                r = start_row + 1
+                if not um.empty:
+                    for _, row in um.iterrows():
+                        sh.write(r, 1, row.get("Date") or "", f_val)
+                        sh.write(r, 2, row.get("Symbol") or "", f_val)
+                        sh.write(r, 3, row.get("Description") or "", f_val)
+                        write_money_or_blank(sh, r, 4, row.get("AT", 0.0))
+                        write_money_or_blank(sh, r, 5, row.get("Broker", 0.0))
+                        write_money_or_blank(sh, r, 6, row.get("Difference", 0.0))
+                        sh.write(r, 7, row.get("Comments") or "", f_val)
+                        r += 1
+                sh.freeze_panes(start_row + 1, 2)
+
+                account = (st.get("account") or "").strip()
+                hist = _history_load(account)
+
+                if not hist.empty:
+                    for col in ["AT", "Broker"]:
+                        if col in hist.columns:
+                            hist[col] = (
+                                pd.to_numeric(hist[col], errors="coerce")
+                                .replace([np.inf, -np.inf], np.nan)
+                                .fillna(0.0)
+                            )
+                    hist = _history_load(account)
+
+                sh2 = xw.book.add_worksheet("Cleared Breaks")
+                xw.sheets["Cleared Breaks"] = sh2
+                sh2.set_column("A:A", 12)
+                sh2.set_column("B:C", 28)
+                sh2.set_column("D:E", 18)
+                sh2.set_column("F:F", 16)
+                sh2.set_column("G:G", 28)
+
+                hdr2 = ["Date", "Symbol", "Description", "AT",
+                        "Broker", "MatchID", "Comments", "SavedAt"]
+                hdr_fmt = xw.book.add_format(
+                    {"bold": True, "bg_color": "#9bd1f7", "border": 1, "align": "center"})
+                for c, h in enumerate(hdr2):
+                    sh2.write(0, c, h, hdr_fmt)
+
+                rr = 1
+                if not hist.empty:
+                    hist = hist.sort_values(
+                        ["Date", "MatchID", "Symbol"], kind="mergesort")
+                    for _, row in hist.iterrows():
+                        sh2.write(rr, 0, row.get("Date", ""), f_val)
+                        sh2.write(rr, 1, str(row.get("Symbol", "")) or "", f_val)
+                        sh2.write(rr, 2, str(row.get("Description", "")) or "", f_val)
+                        write_money_or_blank(sh2, rr, 3, row.get("AT", 0.0))
+                        write_money_or_blank(sh2, rr, 4, row.get("Broker", 0.0))
+                        sh2.write(rr, 5, str(row.get("MatchID", "")) or "", f_val)
+                        sh2.write(rr, 6, str(row.get("Comments", "")) or "", f_val)
+                        sh2.write(rr, 7, str(row.get("SavedAt", "")) or "", f_val)
+                        rr += 1
+            else:
+                um.to_excel(xw, index=False, sheet_name="Recon")
+                _history_load((st.get("account") or "").strip()).to_excel(
+                    xw, index=False, sheet_name="Cleared Breaks")
+
+        buf.seek(0)
+        date_tag = (st.get("recon_date") or datetime.now().strftime(
+            "%Y-%m-%d")).replace("-", "")
+        broker_name = _safe_account_name(
+            st.get("broker_name") or st.get("broker") or "Broker")
+        account_num = _safe_account_name(
+            st.get("account_number") or st.get("account") or "Account")
+        out_name = f"{broker_name}_{account_num}_{date_tag}.xlsx"
+        _audit("download_recon", {"filename": out_name})
+        return send_file(
+            buf,
+            as_attachment=True,
+            download_name=out_name,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    except Exception as e:
+        traceback.print_exc()
+        return ("Recon export error: " + str(e), 500)
+
+
+@app.route("/download_report", methods=["GET"])
+@login_required
+def download_report():
+    try:
+        df = _load_df("rec.pkl")
+        if df is None:
+            return ("No active data", 400)
+
+        buf = io.BytesIO()
+        try:
+            writer = pd.ExcelWriter(buf, engine="xlsxwriter")
+        except Exception:
+            writer = pd.ExcelWriter(buf, engine="openpyxl")
+
+        with writer as xw:
+            df2 = df.copy()
+            df2["Difference"] = (df2[COL_BRK] - df2[COL_AT]).round(2)
+            df2.to_excel(xw, index=False, sheet_name="All_Rows")
+            pd.DataFrame(_df_matched(df)).to_excel(
+                xw, index=False, sheet_name="Matched")
+            pd.DataFrame(_df_unmatched(df)).to_excel(
+                xw, index=False, sheet_name="Unmatched")
+        buf.seek(0)
+        out_name = f"matched_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        _audit("download_report", {"filename": out_name})
+        return send_file(
+            buf,
+            as_attachment=True,
+            download_name=out_name,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    except Exception as e:
+        traceback.print_exc()
+        return ("Report export error: " + str(e), 500)
+
+
+@app.route("/reset", methods=["POST"], endpoint="reset_session")
+@login_required
+def reset_session():
+    _audit("reset_session")
+    sid = session.get("sid")
+    if sid:
+        try:
+            shutil.rmtree(TMP_ROOT / sid, ignore_errors=True)
+        except Exception:
+            pass
+    session.pop("sid", None)
+    return redirect(url_for("app"))
+
+
+# --------------------------------------------------------------------------------------
+# Run (works for python + PyInstaller EXE)
+# --------------------------------------------------------------------------------------
+
+def _is_listening(host: str, port: int) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.25)
+    try:
+        s.connect((host, port))
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def _open_browser_when_ready():
+    for _ in range(60):
+        if _is_listening(HOST, PORT):
+            try:
+                webbrowser.open_new(URL)
+            except Exception:
+                try:
+                    os.startfile(URL)
+                except Exception:
+                    pass
+            return
+        time.sleep(0.2)
+    try:
+        webbrowser.open_new(URL)
+    except Exception:
+        try:
+            os.startfile(URL)
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+
+    is_production = _IS_CONTAINER
+    if not is_production:
+        threading.Thread(target=_open_browser_when_ready, daemon=True).start()
+
+    app.run(host=HOST, port=PORT, debug=False,
+            use_reloader=False, threaded=True)

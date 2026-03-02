@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>MongoDB required · Cash Reconciliation Pro</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="{{ url_for('static', filename='recon.ico') }}">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600&display=swap" rel="stylesheet">
+  <style>
+    :root { --line: #243356; --text: #e7ecf6; --muted: #9fb2ce; --warn: #f59e0b; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      color: var(--text); background: linear-gradient(180deg, #070c1b 0%, #050812 100%);
+      font-family: "IBM Plex Sans", system-ui, sans-serif; padding: 20px; }
+    .card { max-width: 420px; border: 1px solid var(--line); border-radius: 18px; padding: 28px;
+      background: rgba(9, 16, 34, .85); }
+    h1 { margin: 0 0 12px; font-size: 1.2rem; }
+    p { color: var(--muted); margin: 0; line-height: 1.5; }
+    .warn { color: var(--warn); margin-top: 16px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Application unavailable</h1>
+    <p>This application requires a connection to MongoDB. The database could not be reached.</p>
+    <p class="warn">Please check the MongoDB server and connection settings, then try again.</p>
+  </div>
+</body>
+</html>
